@@ -1,0 +1,53 @@
+{
+  "name": "fires-of-atlas",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fires of Atlas — First-person capital ship command bridge & tactical space combat game",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "electron:start": "npm run build && electron .",
+    "package:win": "electron-builder --win portable --x64",
+    "dist:win": "npm run build && npm run package:win"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.2"
+  },
+  "build": {
+    "appId": "com.drgauthier.firesofatlas",
+    "productName": "Fires of Atlas",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "build/icon.png"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "portable": {
+      "artifactName": "FiresOfAtlas.exe"
+    }
+  }
+}

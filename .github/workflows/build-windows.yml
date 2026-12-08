@@ -1,0 +1,54 @@
+name: Build Windows Standalone (.exe)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows 64-bit Portable Executable
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check and build web bundle
+        run: npm run build
+
+      - name: Package portable Windows .exe
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run package:win
+
+      - name: Verify standalone executable output
+        shell: pwsh
+        run: |
+          $exe = "release\FiresOfAtlas.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "Expected portable executable not found at $exe"
+            exit 1
+          }
+          Get-Item $exe | Select-Object Name, Length
+
+      - name: Upload Windows standalone artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fires-of-atlas-windows
+          path: release/FiresOfAtlas.exe
+          if-no-files-found: error
+          retention-days: 30
