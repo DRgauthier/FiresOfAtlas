@@ -67,6 +67,8 @@ export function createCommanderCamera(
   };
 
   const onPointerDown = (e: PointerEvent): void => {
+    const snap = store.getSnapshot();
+    if (snap.runPhase !== 'active' || snap.isDocked) return;
     if (e.button !== 0 && e.button !== 2) return;
     isDragging = true;
     pointerDownX = e.clientX;
@@ -77,13 +79,21 @@ export function createCommanderCamera(
 
     const hit = hitTest(e.clientX, e.clientY);
     const isHoloContext =
-      e.button === 0 && (hit === 'holotable' || store.getSnapshot().cameraPreset === 'holotable');
+      e.button === 0 && (hit === 'holotable' || snap.cameraPreset === 'holotable');
     dragMode = isHoloContext ? 'hologram' : 'camera';
 
     canvas.setPointerCapture(e.pointerId);
   };
 
   const onPointerMove = (e: PointerEvent): void => {
+    const snap = store.getSnapshot();
+    if (snap.runPhase !== 'active' || snap.isDocked) {
+      if (isDragging) isDragging = false;
+      store.setHoveredTarget(null);
+      canvas.style.cursor = 'default';
+      return;
+    }
+
     if (isDragging) {
       const dx = e.clientX - lastPointerX;
       const dy = e.clientY - lastPointerY;
@@ -118,6 +128,8 @@ export function createCommanderCamera(
       canvas.releasePointerCapture(e.pointerId);
     }
 
+    if (store.getSnapshot().runPhase !== 'active') return;
+
     const moved = Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY);
     // Treat as a click if pointer barely moved
     if (e.button === 0 && moved < 6 && totalDragDist < 10) {
@@ -135,6 +147,7 @@ export function createCommanderCamera(
 
   const onWheel = (e: WheelEvent): void => {
     const snap = store.getSnapshot();
+    if (snap.runPhase !== 'active' || snap.isDocked) return;
     if (snap.cameraPreset === 'holotable' || snap.hoveredTarget === 'holotable') {
       e.preventDefault();
       holoCallbacks.zoomByWheel(e.deltaY);
@@ -148,6 +161,9 @@ export function createCommanderCamera(
   const onKeyDown = (e: KeyboardEvent): void => {
     // Ignore hotkeys if typing inside an input
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    const snap = store.getSnapshot();
+    if (snap.runPhase !== 'active') return;
+
     switch (e.key) {
       case '1':
         store.setCameraPreset('bridge');
@@ -160,6 +176,13 @@ export function createCommanderCamera(
         break;
       case '4':
         store.openCrewPanel('flightCommander');
+        break;
+      case '5':
+        if (snap.isDocked) {
+          store.undockFromStation();
+        } else if (snap.canDockAtStation) {
+          store.dockAtStation();
+        }
         break;
       case 'Escape':
         store.closeCrewPanel();
@@ -184,18 +207,26 @@ export function createCommanderCamera(
       const idleBobY = Math.sin(elapsed * 0.9) * 0.008;
       const idleRoll = Math.sin(elapsed * 0.55) * 0.0022;
 
-      // Low-frequency bridge hull vibration during warp spool-up, transit, and arrival drop-out
-      const shake = snap.warpShakeIntensity;
+      // Combine warp hull vibration + direct combat impact jolt / destruction tremor
+      const warpShake = snap.warpShakeIntensity;
+      const hitShake = snap.hullImpactShake;
       const warpShakeX =
-        shake > 0.001
-          ? (Math.sin(elapsed * 23.0) * 0.6 + Math.sin(elapsed * 37.3) * 0.4) * 0.018 * shake
+        warpShake > 0.001
+          ? (Math.sin(elapsed * 23.0) * 0.6 + Math.sin(elapsed * 37.3) * 0.4) * 0.018 * warpShake
           : 0;
       const warpShakeY =
-        shake > 0.001
-          ? (Math.cos(elapsed * 19.7) * 0.65 + Math.sin(elapsed * 41.1) * 0.35) * 0.016 * shake
+        warpShake > 0.001
+          ? (Math.cos(elapsed * 19.7) * 0.65 + Math.sin(elapsed * 41.1) * 0.35) * 0.016 * warpShake
           : 0;
       const warpShakeRoll =
-        shake > 0.001 ? Math.sin(elapsed * 15.4) * 0.0042 * shake : 0;
+        warpShake > 0.001 ? Math.sin(elapsed * 15.4) * 0.0042 * warpShake : 0;
+
+      const hitShakeX =
+        hitShake > 0.001 ? Math.sin(elapsed * 53.0) * 0.065 * hitShake : 0;
+      const hitShakeY =
+        hitShake > 0.001 ? Math.cos(elapsed * 47.0) * 0.055 * hitShake : 0;
+      const hitShakeRoll =
+        hitShake > 0.001 ? Math.sin(elapsed * 39.0) * 0.022 * hitShake : 0;
 
       currentPos.lerp(targetPreset.position, damp);
 
@@ -210,7 +241,8 @@ export function createCommanderCamera(
       currentPitch += (targetPitch - currentPitch) * damp;
 
       // Subtle FOV widening during warp tunnel for dynamic sense of speed
-      const warpFovBonus = snap.travelState === 'warping' ? 3.8 : snap.travelState === 'spooling' ? 1.2 : 0;
+      const warpFovBonus =
+        snap.travelState === 'warping' ? 3.8 : snap.travelState === 'spooling' ? 1.2 : 0;
       const desiredFov = targetPreset.fov + warpFovBonus;
 
       if (Math.abs(desiredFov - currentFov) > 0.01) {
@@ -220,11 +252,16 @@ export function createCommanderCamera(
       }
 
       camera.position.set(
-        currentPos.x + warpShakeX,
-        currentPos.y + idleBobY + warpShakeY,
+        currentPos.x + warpShakeX + hitShakeX,
+        currentPos.y + idleBobY + warpShakeY + hitShakeY,
         currentPos.z,
       );
-      camera.rotation.set(currentPitch, currentYaw, idleRoll + warpShakeRoll, 'YXZ');
+      camera.rotation.set(
+        currentPitch,
+        currentYaw,
+        idleRoll + warpShakeRoll + hitShakeRoll,
+        'YXZ',
+      );
 
       // Keep camera safely inside bridge bounds relative to commander seat
       if (activePreset === 'bridge') {

@@ -1,13 +1,15 @@
 import * as THREE from 'three';
 import { CARRIER_TURRET_MOUNTS, PALETTE } from '../core/config';
 import type { GameStore } from '../core/state';
-import type { TurretMountConfig, Updatable } from '../core/types';
+import type { CarrierHardpointLoadout, TurretMountConfig, Updatable } from '../core/types';
 import { hasClearCarrierLineOfSight } from '../world/hullBounds';
 import type { DamageableTarget, ProjectileSystem } from './projectiles';
 import type { VfxSystem } from './vfx';
 
 export interface TurretSystem extends Updatable {
   group: THREE.Group;
+  applyLoadout: (loadout: CarrierHardpointLoadout) => void;
+  dispose: () => void;
 }
 
 interface TurretActor {
@@ -33,6 +35,21 @@ interface TurretActor {
   beamImpact?: THREE.Mesh;
   beamActiveTime: number;
   beamCooldown: number;
+}
+
+function disposeObjectGeometries(obj: THREE.Object3D, disposeMaterials = false): void {
+  obj.traverse((child) => {
+    if (child instanceof THREE.Mesh) {
+      child.geometry.dispose();
+      if (disposeMaterials) {
+        if (Array.isArray(child.material)) {
+          for (const m of child.material) m.dispose();
+        } else {
+          child.material.dispose();
+        }
+      }
+    }
+  });
 }
 
 export function createTurretSystem(
@@ -79,156 +96,172 @@ export function createTurretSystem(
 
   const turrets: TurretActor[] = [];
 
-  for (const cfg of CARRIER_TURRET_MOUNTS) {
-    const yawPivot = new THREE.Group();
-    yawPivot.position.copy(cfg.position);
-    yawPivot.rotation.y = cfg.baseYaw;
-
-    const pitchPivot = new THREE.Group();
-    pitchPivot.position.set(0, 0.95, 0);
-    yawPivot.add(pitchPivot);
-
-    const barrels: THREE.Mesh[] = [];
-    const muzzleOffsets: THREE.Vector3[] = [];
-
-    if (cfg.weaponType === 'chaingun') {
-      // Heavy armored turret cupola
-      const housing = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.35, 3.1), armorMid);
-      housing.position.set(0, 0.65, 0.2);
-      yawPivot.add(housing);
-
-      const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.22, 1.4), chaingunTrimMat);
-      stripe.position.set(0, 1.15, 0.4);
-      yawPivot.add(stripe);
-
-      // Cradle + twin chaingun barrels pointing down local -Z
-      const breech = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.85, 1.6), armorDark);
-      pitchPivot.add(breech);
-
-      for (const side of [-0.58, 0.58]) {
-        const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.24, 4.4, 6), barrelMat);
-        barrel.rotation.x = Math.PI / 2;
-        barrel.position.set(side, 0.05, -2.4);
-        pitchPivot.add(barrel);
-        barrels.push(barrel);
-        muzzleOffsets.push(new THREE.Vector3(side, 0.05, -4.75));
+  const clearTurrets = (): void => {
+    for (const t of turrets) {
+      group.remove(t.yawPivot);
+      disposeObjectGeometries(t.yawPivot, false);
+      if (t.beamGroup) {
+        group.remove(t.beamGroup);
+        disposeObjectGeometries(t.beamGroup, true);
       }
-    } else {
-      // Heavy Beam Laser Battery
-      const housing = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 2.05, 1.45, 6), armorMid);
-      housing.position.set(0, 0.72, 0);
-      yawPivot.add(housing);
+    }
+    turrets.length = 0;
+  };
 
-      // Twin focusing prongs + central glowing emitter lens
-      const emitterBody = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.15, 2.6), armorDark);
-      emitterBody.position.set(0, 0.1, -0.4);
-      pitchPivot.add(emitterBody);
+  const buildTurrets = (loadout: CarrierHardpointLoadout): void => {
+    clearTurrets();
 
-      for (const side of [-0.72, 0.72]) {
-        const prong = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.55, 4.1), armorMid);
-        prong.position.set(side, 0.08, -2.1);
-        pitchPivot.add(prong);
+    for (const baseCfg of CARRIER_TURRET_MOUNTS) {
+      const weaponType = loadout[baseCfg.slot] ?? baseCfg.weaponType;
+      const cfg: TurretMountConfig = { ...baseCfg, weaponType };
+
+      const yawPivot = new THREE.Group();
+      yawPivot.position.copy(cfg.position);
+      yawPivot.rotation.y = cfg.baseYaw;
+
+      const pitchPivot = new THREE.Group();
+      pitchPivot.position.set(0, 0.95, 0);
+      yawPivot.add(pitchPivot);
+
+      const barrels: THREE.Mesh[] = [];
+      const muzzleOffsets: THREE.Vector3[] = [];
+
+      if (cfg.weaponType === 'chaingun') {
+        // Heavy Point Defense Chaingun cupola
+        const housing = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.35, 3.1), armorMid);
+        housing.position.set(0, 0.65, 0.2);
+        yawPivot.add(housing);
+
+        const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.22, 1.4), chaingunTrimMat);
+        stripe.position.set(0, 1.15, 0.4);
+        yawPivot.add(stripe);
+
+        const breech = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.85, 1.6), armorDark);
+        pitchPivot.add(breech);
+
+        for (const side of [-0.58, 0.58]) {
+          const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.24, 4.4, 6), barrelMat);
+          barrel.rotation.x = Math.PI / 2;
+          barrel.position.set(side, 0.05, -2.4);
+          pitchPivot.add(barrel);
+          barrels.push(barrel);
+          muzzleOffsets.push(new THREE.Vector3(side, 0.05, -4.75));
+        }
+      } else {
+        // Long-Range Beam Laser Battery
+        const housing = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 2.05, 1.45, 6), armorMid);
+        housing.position.set(0, 0.72, 0);
+        yawPivot.add(housing);
+
+        const emitterBody = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.15, 2.6), armorDark);
+        emitterBody.position.set(0, 0.1, -0.4);
+        pitchPivot.add(emitterBody);
+
+        for (const side of [-0.72, 0.72]) {
+          const prong = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.55, 4.1), armorMid);
+          prong.position.set(side, 0.08, -2.1);
+          pitchPivot.add(prong);
+        }
+
+        const coil = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.42, 3.4, 8), beamCoilMat);
+        coil.rotation.x = Math.PI / 2;
+        coil.position.set(0, 0.08, -1.9);
+        pitchPivot.add(coil);
+        barrels.push(coil);
+        muzzleOffsets.push(new THREE.Vector3(0, 0.08, -4.1));
       }
 
-      const coil = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.42, 3.4, 8), beamCoilMat);
-      coil.rotation.x = Math.PI / 2;
-      coil.position.set(0, 0.08, -1.9);
-      pitchPivot.add(coil);
-      barrels.push(coil);
-      muzzleOffsets.push(new THREE.Vector3(0, 0.08, -4.1));
+      group.add(yawPivot);
+
+      const actor: TurretActor = {
+        config: cfg,
+        yawPivot,
+        pitchPivot,
+        muzzleOffsets,
+        barrels,
+        currentYaw: cfg.baseYaw,
+        currentPitch: 0.14,
+        target: null,
+        cooldown: 0.35 + Math.random() * 0.45,
+        burstShotsLeft: 0,
+        shotInterval: 0,
+        barrelIndex: 0,
+        beamActiveTime: 0,
+        beamCooldown: 0.45 + Math.random() * 0.65,
+      };
+
+      if (cfg.weaponType === 'beam') {
+        const beamGroup = new THREE.Group();
+        beamGroup.visible = false;
+
+        const coreGeo = new THREE.CylinderGeometry(0.18, 0.18, 1, 6, 1, true);
+        coreGeo.rotateX(Math.PI / 2);
+        coreGeo.translate(0, 0, 0.5);
+        const beamCore = new THREE.Mesh(
+          coreGeo,
+          new THREE.MeshBasicMaterial({
+            color: PALETTE.beamCore,
+            blending: THREE.AdditiveBlending,
+            transparent: true,
+            opacity: 0.95,
+            depthWrite: false,
+          }),
+        );
+
+        const glowGeo = new THREE.CylinderGeometry(0.62, 0.62, 1, 6, 1, true);
+        glowGeo.rotateX(Math.PI / 2);
+        glowGeo.translate(0, 0, 0.5);
+        const beamGlow = new THREE.Mesh(
+          glowGeo,
+          new THREE.MeshBasicMaterial({
+            color: PALETTE.beamGlow,
+            blending: THREE.AdditiveBlending,
+            transparent: true,
+            opacity: 0.42,
+            depthWrite: false,
+          }),
+        );
+
+        const beamImpact = new THREE.Mesh(
+          new THREE.OctahedronGeometry(1.5, 0),
+          new THREE.MeshBasicMaterial({
+            color: PALETTE.beamCore,
+            blending: THREE.AdditiveBlending,
+            transparent: true,
+            opacity: 0.9,
+            depthWrite: false,
+          }),
+        );
+
+        beamGroup.add(beamCore, beamGlow, beamImpact);
+        group.add(beamGroup);
+
+        actor.beamGroup = beamGroup;
+        actor.beamCore = beamCore;
+        actor.beamGlow = beamGlow;
+        actor.beamImpact = beamImpact;
+      }
+
+      turrets.push(actor);
     }
+  };
 
-    group.add(yawPivot);
-
-    const actor: TurretActor = {
-      config: cfg,
-      yawPivot,
-      pitchPivot,
-      muzzleOffsets,
-      barrels,
-      currentYaw: cfg.baseYaw,
-      currentPitch: 0.14,
-      target: null,
-      cooldown: 0.4 + Math.random() * 0.6,
-      burstShotsLeft: 0,
-      shotInterval: 0,
-      barrelIndex: 0,
-      beamActiveTime: 0,
-      beamCooldown: 0.5 + Math.random() * 0.8,
-    };
-
-    // Create dedicated reusable laser beam meshes for beam turrets
-    if (cfg.weaponType === 'beam') {
-      const beamGroup = new THREE.Group();
-      beamGroup.visible = false;
-
-      // Unit-length cylinder along +Z (origin at z=0, end at z=1) so scaling Z sets exact range
-      const coreGeo = new THREE.CylinderGeometry(0.18, 0.18, 1, 6, 1, true);
-      coreGeo.rotateX(Math.PI / 2);
-      coreGeo.translate(0, 0, 0.5);
-      const beamCore = new THREE.Mesh(
-        coreGeo,
-        new THREE.MeshBasicMaterial({
-          color: PALETTE.beamCore,
-          blending: THREE.AdditiveBlending,
-          transparent: true,
-          opacity: 0.95,
-          depthWrite: false,
-        }),
-      );
-
-      const glowGeo = new THREE.CylinderGeometry(0.62, 0.62, 1, 6, 1, true);
-      glowGeo.rotateX(Math.PI / 2);
-      glowGeo.translate(0, 0, 0.5);
-      const beamGlow = new THREE.Mesh(
-        glowGeo,
-        new THREE.MeshBasicMaterial({
-          color: PALETTE.beamGlow,
-          blending: THREE.AdditiveBlending,
-          transparent: true,
-          opacity: 0.42,
-          depthWrite: false,
-        }),
-      );
-
-      const beamImpact = new THREE.Mesh(
-        new THREE.OctahedronGeometry(1.5, 0),
-        new THREE.MeshBasicMaterial({
-          color: PALETTE.beamCore,
-          blending: THREE.AdditiveBlending,
-          transparent: true,
-          opacity: 0.9,
-          depthWrite: false,
-        }),
-      );
-
-      beamGroup.add(beamCore, beamGlow, beamImpact);
-      group.add(beamGroup);
-
-      actor.beamGroup = beamGroup;
-      actor.beamCore = beamCore;
-      actor.beamGlow = beamGlow;
-      actor.beamImpact = beamImpact;
-    }
-
-    turrets.push(actor);
-  }
+  buildTurrets(store.getSnapshot().hardpoints);
+  const unsubLoadout = store.onLoadoutChanged((loadout) => {
+    buildTurrets(loadout);
+  });
 
   const tmpDir = new THREE.Vector3();
   const tmpMuzzleWorld = new THREE.Vector3();
   const tmpTurretOrigin = new THREE.Vector3();
 
-  const MAX_TURRET_RANGE = 305;
   const MIN_TURRET_RANGE = 20;
 
-  /**
-   * Enforces realistic broadside/dorsal firing arcs and hull/bridge line-of-sight
-   * so turrets never shoot through the carrier deck, opposite sponson, or bridge tower.
-   */
   const isTargetInFiringArc = (
     turret: TurretActor,
     targetPos: THREE.Vector3,
   ): boolean => {
+    const maxRange = turret.config.weaponType === 'beam' ? 360 : 275;
     tmpTurretOrigin.set(
       turret.config.position.x,
       turret.config.position.y + 1.0,
@@ -236,7 +269,7 @@ export function createTurretSystem(
     );
     tmpDir.copy(targetPos).sub(tmpTurretOrigin);
     const dist = tmpDir.length();
-    if (dist < MIN_TURRET_RANGE || dist > MAX_TURRET_RANGE) return false;
+    if (dist < MIN_TURRET_RANGE || dist > maxRange) return false;
 
     // Never fire aft back toward the bridge superstructure
     const maxAllowedZ = Math.min(-24, turret.config.position.z + 24);
@@ -259,7 +292,6 @@ export function createTurretSystem(
       return false;
     }
 
-    // Explicit ray-vs-AABB occlusion check against carrier hull & bridge superstructure
     return hasClearCarrierLineOfSight(tmpTurretOrigin, targetPos);
   };
 
@@ -292,32 +324,41 @@ export function createTurretSystem(
 
   return {
     group,
+    applyLoadout: buildTurrets,
+    dispose() {
+      unsubLoadout();
+      clearTurrets();
+      armorMid.dispose();
+      armorDark.dispose();
+      barrelMat.dispose();
+      beamCoilMat.dispose();
+      chaingunTrimMat.dispose();
+    },
     update(dt: number, elapsed: number) {
       const snap = store.getSnapshot();
       const inTransit = snap.travelState === 'spooling' || snap.travelState === 'warping';
-      const autoFire = snap.turretAutoFire && !inTransit;
-      const hostiles = inTransit ? [] : getHostileTargets();
+      const offline = inTransit || snap.isDocked || snap.runPhase !== 'active';
+      const autoFire = snap.turretAutoFire && !offline;
+      const hostiles = offline ? [] : getHostileTargets();
 
       for (let i = 0; i < turrets.length; i++) {
         const t = turrets[i];
 
-        // Recover chaingun barrel recoil smoothly
         if (t.config.weaponType === 'chaingun') {
           for (const b of t.barrels) {
             b.position.z += (-2.4 - b.position.z) * Math.min(1, dt * 16);
           }
         }
 
-        // During warp spool-up and transit, immediately neutralize & stow turrets forward
-        if (inTransit) {
+        if (offline) {
           t.target = null;
           t.burstShotsLeft = 0;
           t.beamActiveTime = 0;
           if (t.beamGroup) {
             t.beamGroup.visible = false;
           }
-          const stowYaw = 0;
-          const stowPitch = 0.06;
+          const stowYaw = snap.runPhase === 'active' ? 0 : t.currentYaw;
+          const stowPitch = snap.runPhase === 'active' ? 0.06 : 0.02;
           let dYaw = stowYaw - t.currentYaw;
           while (dYaw > Math.PI) dYaw -= Math.PI * 2;
           while (dYaw < -Math.PI) dYaw += Math.PI * 2;
@@ -328,7 +369,6 @@ export function createTurretSystem(
           continue;
         }
 
-        // Validate target is still alive AND inside clear firing arc / LOS
         if (
           !autoFire ||
           !t.target ||
@@ -348,17 +388,15 @@ export function createTurretSystem(
         if (t.target) {
           tmpDir.copy(t.target.position).sub(t.config.position);
           const horizDist = Math.hypot(tmpDir.x, tmpDir.z);
-          // Turret local forward is -Z
           desiredYaw = Math.atan2(-tmpDir.x, -tmpDir.z);
           desiredPitch = THREE.MathUtils.clamp(Math.atan2(tmpDir.y, horizDist), 0.05, 1.15);
 
-          // Shortest angular delta
           let dYaw = desiredYaw - t.currentYaw;
           while (dYaw > Math.PI) dYaw -= Math.PI * 2;
           while (dYaw < -Math.PI) dYaw += Math.PI * 2;
           const dPitch = desiredPitch - t.currentPitch;
 
-          const turnRate = t.config.weaponType === 'chaingun' ? 2.8 : 1.9;
+          const turnRate = t.config.weaponType === 'chaingun' ? 3.1 : 2.05;
           t.currentYaw += THREE.MathUtils.clamp(dYaw, -turnRate * dt, turnRate * dt);
           t.currentPitch += THREE.MathUtils.clamp(dPitch, -turnRate * dt, turnRate * dt);
           aimError = Math.hypot(dYaw, dPitch);
@@ -373,13 +411,12 @@ export function createTurretSystem(
         t.yawPivot.rotation.y = t.currentYaw;
         t.pitchPivot.rotation.x = t.currentPitch;
 
-        // Fire control
         if (t.config.weaponType === 'chaingun') {
-          if (autoFire && t.target && aimError < 0.14) {
+          if (autoFire && t.target && aimError < 0.16) {
             if (t.burstShotsLeft > 0) {
               t.shotInterval -= dt;
               if (t.shotInterval <= 0) {
-                t.shotInterval = 0.115;
+                t.shotInterval = 0.095;
                 t.burstShotsLeft--;
 
                 const idx = t.barrelIndex % t.muzzleOffsets.length;
@@ -387,18 +424,17 @@ export function createTurretSystem(
                 tmpMuzzleWorld.copy(t.muzzleOffsets[idx]);
                 t.pitchPivot.localToWorld(tmpMuzzleWorld);
 
-                // Final muzzle-to-target LOS check so rounds never clip deck armor or bridge
                 if (hasClearCarrierLineOfSight(tmpMuzzleWorld, t.target.position)) {
                   t.barrels[idx].position.z = -1.92;
 
                   const shotDir = t.target.position.clone().sub(tmpMuzzleWorld).normalize();
-                  shotDir.x += (Math.random() - 0.5) * 0.036;
-                  shotDir.y += (Math.random() - 0.5) * 0.036;
-                  shotDir.z += (Math.random() - 0.5) * 0.036;
+                  shotDir.x += (Math.random() - 0.5) * 0.032;
+                  shotDir.y += (Math.random() - 0.5) * 0.032;
+                  shotDir.z += (Math.random() - 0.5) * 0.032;
 
                   projectiles.spawnTracer(tmpMuzzleWorld, shotDir, 'friendly', {
-                    speed: 210,
-                    damage: 7,
+                    speed: 225,
+                    damage: 8,
                     color: PALETTE.tracerGold,
                     length: 5.0,
                   });
@@ -410,14 +446,13 @@ export function createTurretSystem(
             } else {
               t.cooldown -= dt;
               if (t.cooldown <= 0) {
-                t.burstShotsLeft = 6;
+                t.burstShotsLeft = 8;
                 t.shotInterval = 0;
-                t.cooldown = 1.05 + Math.random() * 0.5;
+                t.cooldown = 0.92 + Math.random() * 0.42;
               }
             }
           }
         } else if (t.beamGroup && t.beamCore && t.beamGlow && t.beamImpact) {
-          // Beam Laser Battery logic
           if (t.beamActiveTime > 0) {
             t.beamActiveTime -= dt;
             tmpMuzzleWorld.copy(t.muzzleOffsets[0]);
@@ -444,8 +479,7 @@ export function createTurretSystem(
               t.beamImpact.position.set(0, 0, dist);
               t.beamImpact.scale.setScalar(0.8 + Math.random() * 0.65);
 
-              // Continuous laser DPS + occasional sizzling impact sparks
-              t.target.applyDamage(32 * dt, t.target.position);
+              t.target.applyDamage(38 * dt, t.target.position);
               if (Math.random() < dt * 11) {
                 vfx.spawnImpactSparks(t.target.position, PALETTE.beamGlow, 2);
               }
@@ -457,8 +491,8 @@ export function createTurretSystem(
               tmpMuzzleWorld.copy(t.muzzleOffsets[0]);
               t.pitchPivot.localToWorld(tmpMuzzleWorld);
               if (hasClearCarrierLineOfSight(tmpMuzzleWorld, t.target.position)) {
-                t.beamActiveTime = 1.45 + Math.random() * 0.45;
-                t.beamCooldown = 2.05 + Math.random() * 0.75;
+                t.beamActiveTime = 1.55 + Math.random() * 0.45;
+                t.beamCooldown = 1.85 + Math.random() * 0.65;
                 vfx.spawnMuzzleFlash(tmpMuzzleWorld, PALETTE.beamGlow, 1.55);
               }
             }

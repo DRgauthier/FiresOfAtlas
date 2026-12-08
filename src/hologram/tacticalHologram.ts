@@ -358,6 +358,96 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     hudTexture.needsUpdate = true;
   };
 
+  // 3b. Milestone 4: Holotable Rim Engineering Status Readout (facing Commander's Chair)
+  const rimCanvas = document.createElement('canvas');
+  rimCanvas.width = 512;
+  rimCanvas.height = 124;
+  const rimCtx = rimCanvas.getContext('2d');
+  const rimTexture = new THREE.CanvasTexture(rimCanvas);
+  rimTexture.minFilter = THREE.LinearFilter;
+  const rimPlateMat = new THREE.MeshBasicMaterial({
+    map: rimTexture,
+    transparent: true,
+    opacity: 0.92,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const rimStatusPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.96, 0.23), rimPlateMat);
+  rimStatusPlane.position.set(0, -0.34, R + 0.14);
+  rimStatusPlane.rotation.x = -0.52;
+  group.add(rimStatusPlane);
+
+  let lastRimSignature = '';
+  const redrawRimStatus = (
+    shieldPct: number,
+    hullPct: number,
+    capCount: number,
+    maxFighters: number,
+    alertLabel: string,
+    alertCritical: boolean,
+    regenerating: boolean,
+  ): void => {
+    if (!rimCtx) return;
+    const sig = `${shieldPct}|${hullPct}|${capCount}/${maxFighters}|${alertLabel}|${alertCritical ? 1 : 0}|${regenerating ? 1 : 0}`;
+    if (sig === lastRimSignature) return;
+    lastRimSignature = sig;
+
+    const w = rimCanvas.width;
+    const h = rimCanvas.height;
+    rimCtx.clearRect(0, 0, w, h);
+
+    const frameColor = alertCritical ? '#ff4b3e' : '#38d9ff';
+    rimCtx.fillStyle = alertCritical ? 'rgba(38, 8, 12, 0.72)' : 'rgba(6, 20, 34, 0.68)';
+    rimCtx.fillRect(6, 6, w - 12, h - 12);
+    rimCtx.strokeStyle = frameColor;
+    rimCtx.lineWidth = 2.5;
+    rimCtx.strokeRect(6, 6, w - 12, h - 12);
+
+    rimCtx.font = '700 14px Consolas, monospace';
+    rimCtx.fillStyle = '#8ec5e6';
+    rimCtx.textAlign = 'left';
+    rimCtx.fillText('ENGINEERING // CARRIER INTEGRITY', 20, 28);
+
+    rimCtx.textAlign = 'right';
+    rimCtx.fillStyle = alertCritical ? '#ff6a5c' : '#62f2ff';
+    rimCtx.fillText(`WING ${capCount}/${maxFighters} CAP`, w - 20, 28);
+
+    // Shield bar
+    const barW = 216;
+    const barH = 14;
+    rimCtx.textAlign = 'left';
+    rimCtx.font = '700 14px Consolas, monospace';
+    rimCtx.fillStyle = shieldPct <= 0 ? '#ff4b3e' : '#4ae6ff';
+    rimCtx.fillText(
+      `SHIELD ${shieldPct}%${regenerating ? ' +REGEN' : ''}`,
+      20,
+      54,
+    );
+    rimCtx.strokeStyle = 'rgba(74, 230, 255, 0.6)';
+    rimCtx.lineWidth = 1.5;
+    rimCtx.strokeRect(20, 62, barW, barH);
+    rimCtx.fillStyle = shieldPct <= 0 ? '#ff4b3e' : '#38d9ff';
+    rimCtx.fillRect(22, 64, Math.max(0, (barW - 4) * (shieldPct / 100)), barH - 4);
+
+    // Hull bar
+    const hullColor = hullPct <= 25 ? '#ff4b3e' : hullPct <= 60 ? '#ffaa3b' : '#38ff9c';
+    rimCtx.fillStyle = hullColor;
+    rimCtx.fillText(`HULL ${hullPct}%`, 276, 54);
+    rimCtx.strokeStyle = 'rgba(255, 170, 59, 0.55)';
+    rimCtx.strokeRect(276, 62, barW, barH);
+    rimCtx.fillStyle = hullColor;
+    rimCtx.fillRect(278, 64, Math.max(0, (barW - 4) * (hullPct / 100)), barH - 4);
+
+    // Bottom alert ticker
+    rimCtx.textAlign = 'center';
+    rimCtx.font = '700 15px Consolas, monospace';
+    rimCtx.fillStyle = alertCritical ? '#ff5c4d' : '#a8e8ff';
+    rimCtx.fillText(alertLabel, w / 2, 104);
+
+    rimTexture.needsUpdate = true;
+  };
+
   // 4. Shared marker geometries & materials for live world entities
   const fighterGeo = new THREE.ConeGeometry(0.022, 0.068, 4);
   fighterGeo.rotateX(Math.PI / 2);
@@ -657,6 +747,44 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     update(dt: number, elapsed: number) {
       const snap = store.getSnapshot();
       const travelState = snap.travelState;
+
+      // Flicker and black out the holographic projector during catastrophic failure
+      if (snap.runPhase === 'lost') {
+        group.visible = false;
+        return;
+      }
+      if (snap.runPhase === 'destroying') {
+        const flickerOn =
+          snap.destructionProgress < 0.55 && Math.sin(elapsed * 48) > -0.15;
+        group.visible = flickerOn;
+        if (!flickerOn) return;
+      } else {
+        group.visible = true;
+      }
+
+      // Update Holotable Rim Engineering Status Plate
+      const shieldPct = Math.round(
+        (snap.carrierShield / Math.max(1, snap.carrierMaxShield)) * 100,
+      );
+      const hullPct = Math.round(
+        (snap.carrierHull / Math.max(1, snap.carrierMaxHull)) * 100,
+      );
+      const topAlert = snap.activeAlerts[0];
+      const alertLabel = topAlert ? topAlert.label : 'ALL DECKS NOMINAL';
+      const alertCritical = topAlert?.severity === 'critical';
+      redrawRimStatus(
+        shieldPct,
+        hullPct,
+        snap.activeFighters,
+        snap.maxFighters,
+        alertLabel,
+        alertCritical,
+        snap.shieldsRegenerating,
+      );
+      rimPlateMat.opacity =
+        snap.uiFlickerIntensity > 0.1
+          ? 0.92 * (0.45 + Math.random() * 0.55)
+          : 0.92;
 
       // Smooth independent hologram rotation & zoom
       currentYaw += (targetYaw - currentYaw) * Math.min(1, dt * 12);

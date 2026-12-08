@@ -1,3 +1,4 @@
+import { CARRIER_DEFENSE_CONFIG } from '../core/config';
 import type { GameStore } from '../core/state';
 import type { GameStateSnapshot } from '../core/types';
 import {
@@ -305,16 +306,27 @@ export function createFlightOpsModal(
       snap.currentSector.id,
       capCount,
       snap.travelState,
+      snap.miningSkiffs,
       ...snap.availableContracts.map((c) => `${c.id}:${selectedFightersByContract.get(c.id) ?? 1}`),
     ].join('|');
 
     if (boardSig === lastBoardSignature) return;
     lastBoardSignature = boardSig;
 
+    const skiffMul = 1 + snap.miningSkiffs * CARRIER_DEFENSE_CONFIG.miningSkiffYieldBonus;
+
     contractListEl.innerHTML = snap.availableContracts
       .map((contract) => {
         const assigned = selectedFightersByContract.get(contract.id) ?? 1;
-        const proj = computeMissionProjection(contract, assigned);
+        const baseProj = computeMissionProjection(contract, assigned);
+        const proj = {
+          ...baseProj,
+          rewards: {
+            credits: baseProj.rewards.credits,
+            ore: Math.round(baseProj.rewards.ore * skiffMul),
+            salvage: Math.round(baseProj.rewards.salvage * skiffMul),
+          },
+        };
         const canLaunch = isIdle && capCount >= assigned;
 
         const riskClass = `risk-${contract.risk}`;

@@ -27,6 +27,7 @@ export interface WarpTravelDeps {
 
 export interface WarpTravelSystem extends Updatable {
   group: THREE.Group;
+  reset: (sector: SectorNode) => void;
   dispose: () => void;
 }
 
@@ -517,7 +518,9 @@ export function createWarpTravelSystem(deps: WarpTravelDeps): WarpTravelSystem {
             warpShakeIntensity: 0.85,
           });
           store.setNavigatorBanner(
-            `Arrived at ${toSector.name}. Sensors active.`,
+            toSector.type === 'civilized'
+              ? `Arrived at ${toSector.name}. Safe-Harbor Station in range — Dock [5] for repairs & refits.`
+              : `Arrived at ${toSector.name}. Sensors active.`,
             tone,
           );
         }
@@ -570,6 +573,22 @@ export function createWarpTravelSystem(deps: WarpTravelDeps): WarpTravelSystem {
           bannerClearTimer = 5.5;
         }
       }
+    },
+    reset(sector: SectorNode) {
+      active = false;
+      phase = 'idle';
+      phaseElapsed = 0;
+      fromSector = null;
+      toSector = null;
+      purgedOldSector = false;
+      telemetryEmitTimer = 0;
+      bannerClearTimer = 0;
+      audio.stopHum();
+      streakLines.visible = false;
+      arrivalFlashPlane.visible = false;
+      for (const r of slipRings) r.mesh.visible = false;
+      spaceEnv.applySectorImmediate(sector);
+      spaceEnv.setStarVisibility(1.0);
     },
     dispose() {
       unsubWarp();

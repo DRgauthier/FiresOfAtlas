@@ -1,18 +1,25 @@
 import * as THREE from 'three';
 import { CARRIER_TURRET_MOUNTS, PALETTE, WORLD_CONFIG } from '../core/config';
 import type { GameStore } from '../core/state';
-import type { Updatable } from '../core/types';
+import type { CarrierHardpointLoadout, HardpointSlotId, Updatable } from '../core/types';
 
 export interface CarrierHullSystem extends Updatable {
   group: THREE.Group;
   triggerShieldHit: (worldPos: THREE.Vector3) => void;
+  triggerHullImpact: (worldPos: THREE.Vector3) => void;
+  triggerShieldCollapse: () => void;
+  updateHardpointCollars: (loadout: CarrierHardpointLoadout) => void;
   setWarpCharge: (level: number, arrivalFlash?: number) => void;
+  resetVisuals: () => void;
 }
 
-interface ShieldFlash {
+interface ImpactFlash {
   mesh: THREE.Mesh;
   age: number;
   maxAge: number;
+  startScale: number;
+  expandScale: number;
+  peakOpacity: number;
 }
 
 export function createCarrierHull(store: GameStore): CarrierHullSystem {
@@ -221,6 +228,12 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
   }
 
   // 7. Armored Turret Barbettes (pedestals for the 6 visible hull turrets)
+  const collarBySlot: Record<HardpointSlotId, THREE.Mesh[]> = {
+    aft: [],
+    mid: [],
+    fore: [],
+  };
+  const initialLoadout = store.getSnapshot().hardpoints;
   for (const mount of CARRIER_TURRET_MOUNTS) {
     const barbette = new THREE.Mesh(
       new THREE.CylinderGeometry(2.2, 2.9, 1.4, 8),
@@ -229,11 +242,23 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
     barbette.position.set(mount.position.x, mount.position.y - 0.7, mount.position.z);
     group.add(barbette);
 
-    const ringMat = mount.weaponType === 'beam' ? cyanGlow : amberGlow;
+    const activeType = initialLoadout[mount.slot] ?? mount.weaponType;
+    const ringMat = activeType === 'beam' ? cyanGlow : amberGlow;
     const collar = new THREE.Mesh(new THREE.CylinderGeometry(2.35, 2.35, 0.18, 8), ringMat);
     collar.position.set(mount.position.x, mount.position.y - 0.12, mount.position.z);
     group.add(collar);
+    collarBySlot[mount.slot].push(collar);
   }
+
+  const updateHardpointCollars = (loadout: CarrierHardpointLoadout): void => {
+    for (const slot of ['aft', 'mid', 'fore'] as const) {
+      const mat = loadout[slot] === 'beam' ? cyanGlow : amberGlow;
+      for (const mesh of collarBySlot[slot]) {
+        mesh.material = mat;
+      }
+    }
+  };
+  store.onLoadoutChanged(updateHardpointCollars);
 
   // 8. Port (red) and Starboard (green/cyan) navigation strobes at the bow
   const portBeaconMat = new THREE.MeshBasicMaterial({ color: 0xff3b2f });
@@ -263,24 +288,59 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
   let currentWarpCharge = 0;
   let arrivalFlashLevel = 0;
 
-  // Shield ripple flashes when raiders take potshots at the carrier
-  const shieldFlashes: ShieldFlash[] = [];
+  // Shield ripple & hull scorch flashes when hostiles hammer the carrier
+  const impactFlashes: ImpactFlash[] = [];
   const shieldGeo = new THREE.IcosahedronGeometry(5.5, 1);
 
-  const triggerShieldHit = (worldPos: THREE.Vector3): void => {
+  const spawnFlash = (
+    worldPos: THREE.Vector3,
+    color: number,
+    wireframe: boolean,
+    startScale: number,
+    expandScale: number,
+    maxAge: number,
+    peakOpacity: number,
+  ): void => {
     const mat = new THREE.MeshBasicMaterial({
-      color: 0x62e6ff,
-      wireframe: true,
+      color,
+      wireframe,
       transparent: true,
-      opacity: 0.75,
+      opacity: peakOpacity,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     const mesh = new THREE.Mesh(shieldGeo, mat);
     mesh.position.copy(worldPos);
-    mesh.scale.setScalar(0.35);
+    mesh.scale.setScalar(startScale);
     group.add(mesh);
-    shieldFlashes.push({ mesh, age: 0, maxAge: 0.45 });
+    impactFlashes.push({ mesh, age: 0, maxAge, startScale, expandScale, peakOpacity });
+  };
+
+  const triggerShieldHit = (worldPos: THREE.Vector3): void => {
+    spawnFlash(worldPos, 0x62e6ff, true, 0.35, 1.45, 0.45, 0.72);
+  };
+
+  const triggerHullImpact = (worldPos: THREE.Vector3): void => {
+    spawnFlash(worldPos, 0xff6e24, false, 0.45, 1.8, 0.48, 0.85);
+    spawnFlash(worldPos, 0xffb347, true, 0.55, 2.2, 0.52, 0.65);
+  };
+
+  const triggerShieldCollapse = (): void => {
+    spawnFlash(new THREE.Vector3(0, -4, -68), 0x38d9ff, true, 3.2, 11.5, 0.9, 0.9);
+    spawnFlash(new THREE.Vector3(0, -2, -45), 0xff4b3e, true, 2.6, 10.5, 0.85, 0.75);
+  };
+
+  const resetVisuals = (): void => {
+    targetWarpCharge = 0;
+    currentWarpCharge = 0;
+    arrivalFlashLevel = 0;
+    for (let i = impactFlashes.length - 1; i >= 0; i--) {
+      const f = impactFlashes[i];
+      group.remove(f.mesh);
+      (f.mesh.material as THREE.Material).dispose();
+    }
+    impactFlashes.length = 0;
+    updateHardpointCollars(store.getSnapshot().hardpoints);
   };
 
   // Register player carrier in central entity store (for 3D hologram projection)
@@ -296,53 +356,66 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
   return {
     group,
     triggerShieldHit,
+    triggerHullImpact,
+    triggerShieldCollapse,
+    updateHardpointCollars,
     setWarpCharge(level: number, arrivalFlash = 0) {
       targetWarpCharge = THREE.MathUtils.clamp(level, 0, 1.6);
       if (arrivalFlash > arrivalFlashLevel) {
         arrivalFlashLevel = arrivalFlash;
       }
     },
+    resetVisuals,
     update(dt: number, elapsed: number) {
+      const snap = store.getSnapshot();
+      const powerFactor =
+        snap.runPhase === 'lost'
+          ? 0.05
+          : snap.runPhase === 'destroying'
+            ? Math.max(0.05, (1 - snap.destructionProgress) * (0.45 + Math.random() * 0.55))
+            : 1.0;
+
       currentWarpCharge += (targetWarpCharge - currentWarpCharge) * Math.min(1, dt * 5.0);
       arrivalFlashLevel = Math.max(0, arrivalFlashLevel - dt * 1.4);
 
       const warpBoost = currentWarpCharge + arrivalFlashLevel * 1.8;
       const pulseSpeed = 3.8 + currentWarpCharge * 11.5;
 
-      // Runway sequential landing guide wave flowing aft -> bow (accelerates & flares during warp!)
+      // Runway sequential landing guide wave flowing aft -> bow (dims/flickers on catastrophic failure)
       const wavePos = (elapsed * pulseSpeed) % stripCount;
       for (let i = 0; i < stripCount; i++) {
         let dist = Math.abs(i - wavePos);
         if (dist > stripCount * 0.5) dist = stripCount - dist;
         const pulse = Math.max(0, 1 - dist / 2.2);
-        runwayStrips[i].emissiveIntensity = 0.75 + pulse * 2.4 + warpBoost * 3.2;
+        runwayStrips[i].emissiveIntensity =
+          (0.75 + pulse * 2.4 + warpBoost * 3.2) * powerFactor;
       }
 
-      // Flare forward warp conduits, cyan trim, and exterior prow engine glow
-      const conduitJitter = currentWarpCharge > 0.05 ? Math.sin(elapsed * 28) * 0.45 * currentWarpCharge : 0;
-      warpConduitMat.emissiveIntensity = 1.2 + warpBoost * 6.5 + conduitJitter;
-      cyanGlow.emissiveIntensity = 1.8 + warpBoost * 4.5;
-      amberGlow.emissiveIntensity = 2.0 + currentWarpCharge * 1.6;
-      deckLight.intensity = 12 + warpBoost * 28;
-      warpProwLight.intensity = 4 + warpBoost * 58;
+      const conduitJitter =
+        currentWarpCharge > 0.05 ? Math.sin(elapsed * 28) * 0.45 * currentWarpCharge : 0;
+      warpConduitMat.emissiveIntensity = (1.2 + warpBoost * 6.5 + conduitJitter) * powerFactor;
+      cyanGlow.emissiveIntensity = (1.8 + warpBoost * 4.5) * powerFactor;
+      amberGlow.emissiveIntensity = (2.0 + currentWarpCharge * 1.6) * powerFactor;
+      deckLight.intensity = (12 + warpBoost * 28) * powerFactor;
+      hangarLight.intensity = 16 * powerFactor;
+      warpProwLight.intensity = (4 + warpBoost * 58) * powerFactor;
 
-      // Blinking bow navigation beacons
       const blink = Math.sin(elapsed * 4.5) > 0.35 ? 1 : 0.2;
       portBeacon.scale.setScalar(0.7 + blink * 0.5);
       stbdBeacon.scale.setScalar(0.7 + blink * 0.5);
 
-      // Update shield ripple impacts
-      for (let i = shieldFlashes.length - 1; i >= 0; i--) {
-        const f = shieldFlashes[i];
+      // Update shield ripple & hull impact flashes
+      for (let i = impactFlashes.length - 1; i >= 0; i--) {
+        const f = impactFlashes[i];
         f.age += dt;
         const t = f.age / f.maxAge;
         if (t >= 1) {
           group.remove(f.mesh);
           (f.mesh.material as THREE.Material).dispose();
-          shieldFlashes.splice(i, 1);
+          impactFlashes.splice(i, 1);
         } else {
-          f.mesh.scale.setScalar(0.35 + t * 1.45);
-          (f.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.7;
+          f.mesh.scale.setScalar(f.startScale + t * f.expandScale);
+          (f.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * f.peakOpacity;
         }
       }
     },

@@ -19,6 +19,7 @@ interface Projectile {
   velocity: THREE.Vector3;
   faction: ProjectileFaction;
   damage: number;
+  attackerLabel: string;
   age: number;
   maxAge: number;
   sparkColor: number;
@@ -31,14 +32,20 @@ export interface ProjectileSystem extends Updatable {
     origin: THREE.Vector3,
     direction: THREE.Vector3,
     faction: ProjectileFaction,
-    options?: { speed?: number; damage?: number; color?: number; length?: number },
+    options?: {
+      speed?: number;
+      damage?: number;
+      color?: number;
+      length?: number;
+      attackerLabel?: string;
+    },
   ) => void;
 }
 
 export function createProjectileSystem(
   vfx: VfxSystem,
   getHostileTargets: () => DamageableTarget[],
-  onCarrierShieldHit: (pos: THREE.Vector3) => void,
+  onCarrierHit: (pos: THREE.Vector3, damage: number, attacker: string) => boolean,
 ): ProjectileSystem {
   const group = new THREE.Group();
   group.name = 'Projectiles';
@@ -51,13 +58,20 @@ export function createProjectileSystem(
     origin: THREE.Vector3,
     direction: THREE.Vector3,
     faction: ProjectileFaction,
-    options?: { speed?: number; damage?: number; color?: number; length?: number },
+    options?: {
+      speed?: number;
+      damage?: number;
+      color?: number;
+      length?: number;
+      attackerLabel?: string;
+    },
   ): void => {
     const speed = options?.speed ?? (faction === 'friendly' ? 255 : 155);
     const damage = options?.damage ?? 12;
     const color =
       options?.color ?? (faction === 'friendly' ? PALETTE.tracerGold : PALETTE.hostileRed);
     const length = options?.length ?? (faction === 'friendly' ? 4.8 : 3.6);
+    const attackerLabel = options?.attackerLabel ?? 'Hostile Raider';
 
     const mat = new THREE.MeshBasicMaterial({
       color,
@@ -80,8 +94,9 @@ export function createProjectileSystem(
       velocity: dirNorm.multiplyScalar(speed),
       faction,
       damage,
+      attackerLabel,
       age: 0,
-      maxAge: 2.3,
+      maxAge: 2.6,
       sparkColor: color,
     });
   };
@@ -142,15 +157,19 @@ export function createProjectileSystem(
             }
           }
         } else {
-          // Hostile plasma bolt impacts carrier shield bubble along forward hull or bridge shield dome
+          // Hostile plasma bolt impacts carrier shield bubble or exposed hull along forward spine / bridge
           const dx = Math.abs(tmpNext.x - carrierCenter.x);
           const dy = Math.abs(tmpNext.y - carrierCenter.y);
           const dz = Math.abs(tmpNext.z - carrierCenter.z);
-          const hitsForwardHull = dx < 22 && dy < 12 && dz < 88;
+          const hitsForwardHull = dx < 23 && dy < 13 && dz < 90;
           const hitsBridgeShield = BRIDGE_TOWER_LOS_BOX.containsPoint(tmpNext);
           if (hitsForwardHull || hitsBridgeShield) {
-            onCarrierShieldHit(tmpNext.clone());
-            vfx.spawnImpactSparks(tmpNext, 0x62e6ff, 4);
+            const shieldAbsorbed = onCarrierHit(tmpNext.clone(), b.damage, b.attackerLabel);
+            vfx.spawnImpactSparks(
+              tmpNext,
+              shieldAbsorbed ? 0x62e6ff : 0xff7b29,
+              shieldAbsorbed ? 5 : 9,
+            );
             hit = true;
           }
         }

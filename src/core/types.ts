@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 
-export type CameraPreset = 'bridge' | 'holotable' | 'navigator' | 'flightCommander';
+export type CameraPreset =
+  | 'bridge'
+  | 'holotable'
+  | 'navigator'
+  | 'flightCommander'
+  | 'station';
 
 export type CrewStationId = 'navigator' | 'flightCommander';
 
@@ -10,9 +15,15 @@ export type EntityKind = 'carrier' | 'fighter' | 'raider' | 'asteroid' | 'freigh
 
 export type TurretWeaponType = 'chaingun' | 'beam';
 
+export type HardpointSlotId = 'aft' | 'mid' | 'fore';
+
+export type CarrierHardpointLoadout = Record<HardpointSlotId, TurretWeaponType>;
+
 export type SectorType = 'civilized' | 'frontier' | 'lawless';
 
 export type TravelState = 'idle' | 'spooling' | 'warping' | 'arriving';
+
+export type RunPhase = 'active' | 'destroying' | 'lost';
 
 export interface SectorCoordinates {
   x: number;
@@ -35,7 +46,7 @@ export interface NavigatorBanner {
   id: number;
   text: string;
   tone: 'cyan' | 'amber' | 'red';
-  tag?: 'NAV COMMS' | 'FLIGHT COMMS';
+  tag?: 'NAV COMMS' | 'FLIGHT COMMS' | 'ENGINEERING' | 'STATION COMMS' | 'RED ALERT';
 }
 
 export type FighterStatus = 'cap' | 'deployed' | 'damaged' | 'destroyed';
@@ -111,6 +122,41 @@ export interface CombatDropEvent {
   worldPos: THREE.Vector3;
 }
 
+export interface CarrierDamageEvent {
+  hitPos?: THREE.Vector3;
+  shieldAbsorbed: number;
+  hullDamage: number;
+  shieldCollapsed: boolean;
+  destroyed: boolean;
+  attacker: string;
+}
+
+export type CarrierAlertSeverity = 'info' | 'warning' | 'critical';
+
+export interface CarrierAlert {
+  id: string;
+  label: string;
+  severity: CarrierAlertSeverity;
+}
+
+export interface CarrierUpgrades {
+  shieldArrayLevel: number;
+  hullPlatingLevel: number;
+  fighterBayLevel: number;
+}
+
+export interface RunStats {
+  sectorsTraversed: number;
+  visitedSectorIds: string[];
+  totalSalvageHauled: number;
+  totalOreHauled: number;
+  totalCreditsEarned: number;
+  enemiesNeutralized: number;
+  fightersLost: number;
+  timeSurvivedSeconds: number;
+  causeOfDestruction: string | null;
+}
+
 export type FlightOpsVisualEvent =
   | { kind: 'launch'; fighterIds: string[]; headingAngle: number }
   | {
@@ -120,7 +166,7 @@ export type FlightOpsVisualEvent =
       destroyedIds: string[];
       headingAngle: number;
     }
-  | { kind: 'deckLaunch'; fighterId: string; reason: 'fabricated' | 'repaired' };
+  | { kind: 'deckLaunch'; fighterId: string; reason: 'fabricated' | 'repaired' | 'requisitioned' };
 
 export interface TrackedEntity {
   id: string;
@@ -137,6 +183,7 @@ export interface TrackedEntity {
 
 export interface TurretMountConfig {
   id: string;
+  slot: HardpointSlotId;
   side: 'port' | 'starboard';
   weaponType: TurretWeaponType;
   position: THREE.Vector3;
@@ -174,6 +221,32 @@ export interface GameStateSnapshot {
   activeDeployments: ActiveDeployment[];
   fabricationJob: FabricationJob | null;
   recentFlightLogs: DeploymentLogEntry[];
+
+  // Milestone 4: Carrier Integrity, Station Refits & Permadeath Run Loop
+  carrierShield: number;
+  carrierMaxShield: number;
+  carrierHull: number;
+  carrierMaxHull: number;
+  shieldOutOfFireSeconds: number;
+  shieldRegenDelaySeconds: number;
+  shieldRegenRate: number;
+  shieldsRegenerating: boolean;
+  shieldsCollapsed: boolean;
+  hullImpactShake: number;
+  uiFlickerIntensity: number;
+  runPhase: RunPhase;
+  destructionProgress: number;
+
+  isDocked: boolean;
+  canDockAtStation: boolean;
+  hardpoints: CarrierHardpointLoadout;
+  upgrades: CarrierUpgrades;
+  utilityDrones: number;
+  maxUtilityDrones: number;
+  miningSkiffs: number;
+  maxMiningSkiffs: number;
+  activeAlerts: CarrierAlert[];
+  runStats: RunStats;
 
   activeFighters: number;
   activeRaiders: number;

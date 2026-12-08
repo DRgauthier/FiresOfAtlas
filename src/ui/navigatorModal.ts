@@ -201,7 +201,13 @@ export function createNavigatorModal(
 
   btnEngageWarp.addEventListener('click', () => {
     const snap = store.getSnapshot();
-    if (!snap.selectedSectorId || snap.travelState !== 'idle') return;
+    if (snap.travelState !== 'idle') return;
+    const selectedId = snap.selectedSectorId ?? snap.currentSector.id;
+    if (selectedId === snap.currentSector.id && snap.currentSector.type === 'civilized') {
+      store.dockAtStation();
+      return;
+    }
+    if (!snap.selectedSectorId) return;
     store.initiateWarp(snap.selectedSectorId);
   });
 
@@ -434,10 +440,12 @@ export function createNavigatorModal(
       </div>
     `;
 
-    // Configure ENGAGE WARP DRIVE button state
+    // Configure ENGAGE WARP DRIVE / SAFE-HARBOR DOCK button state
+    const canDockHere =
+      snap.travelState === 'idle' && isCurrent && selected.type === 'civilized';
     const canAttemptWarp = snap.travelState === 'idle' && isAdjacent && !isCurrent;
-    btnEngageWarp.disabled = !canAttemptWarp;
-    btnEngageWarp.classList.toggle('ready', canAttemptWarp && !hasActiveDeps);
+    btnEngageWarp.disabled = !canAttemptWarp && !canDockHere;
+    btnEngageWarp.classList.toggle('ready', (canAttemptWarp && !hasActiveDeps) || canDockHere);
     btnEngageWarp.classList.toggle('blocked-by-ops', canAttemptWarp && hasActiveDeps);
 
     if (snap.travelState !== 'idle') {
@@ -445,6 +453,11 @@ export function createNavigatorModal(
       actionHint.textContent = formatStatusReadout(snap);
       officerQuote.textContent =
         '"Sub-light cores locked to warp vector, Commander. Stand by for drop-out telemetry."';
+    } else if (canDockHere) {
+      btnEngageWarp.textContent = 'DOCK WITH SAFE-HARBOR STATION';
+      actionHint.textContent =
+        'Open Drydock Services for hull repairs, fleet requisition, and hardpoint refits';
+      officerQuote.textContent = `"${selected.name} orbital drydock has cleared our docking vector, Commander. Ready to link airlocks on your order."`;
     } else if (isCurrent) {
       btnEngageWarp.textContent = 'CURRENT SECTOR';
       actionHint.textContent = 'Click any connected sector node on the star chart to plot a jump';

@@ -23,6 +23,7 @@ export interface CombatManager extends Updatable {
   beginWarpStreamOut: () => void;
   clearTransientUnits: () => void;
   applySector: (sector: SectorNode) => void;
+  resetForNewRun: (startSector: SectorNode) => void;
 }
 
 type FighterFlightState =
@@ -76,6 +77,8 @@ interface RaiderActor extends DamageableTarget {
   waypoint: THREE.Vector3;
   fireCooldown: number;
   isHeavy: boolean;
+  archetypeLabel: string;
+  carrierFocusBias: number;
 }
 
 interface FreighterActor {
@@ -143,16 +146,18 @@ export function createCombatManager(
 
   // --- Spawn Friendly Escort Fighters synced 1:1 with GameStore fighterPool ---
   const patrolCenterZ = WORLD_CONFIG.carrierCenter.z - 34; // Forward of bridge tower (-112)
-  const initialPool = store.getSnapshot().fighterPool;
-  const fighterCount = initialPool.length;
-  for (let i = 0; i < fighterCount; i++) {
-    const unit = initialPool[i];
+
+  const createFighterActor = (
+    unit: { id: string; status: string },
+    index: number,
+    totalCount: number,
+  ): FighterActor => {
     const mesh = createFriendlyFighterMesh();
     const thrusterPlumes = (mesh.userData.thrusterPlumes as THREE.Mesh[] | undefined) ?? [];
-    const phase = (i / fighterCount) * Math.PI * 2;
-    const rx = 74 + (i % 3) * 20;
-    const rz = 64 + (i % 2) * 18; // Max aft Z stays well ahead of the bridge (-30..-48)
-    const h = 24 + (i - 2) * 6.5; // Elevated above carrier deck & bridge roof
+    const phase = (index / Math.max(1, totalCount)) * Math.PI * 2;
+    const rx = 74 + (index % 3) * 20;
+    const rz = 64 + (index % 2) * 18; // Max aft Z stays well ahead of the bridge (-30..-48)
+    const h = 24 + ((index % 5) - 2) * 6.5; // Elevated above carrier deck & bridge roof
 
     mesh.position.set(
       WORLD_CONFIG.carrierCenter.x + Math.cos(phase) * rx,
@@ -176,22 +181,31 @@ export function createCombatManager(
     };
     store.registerEntity(entity);
 
+    const flightState: FighterFlightState =
+      unit.status === 'cap'
+        ? 'cap'
+        : unit.status === 'deployed'
+          ? 'deployed'
+          : unit.status === 'damaged'
+            ? 'hangar'
+            : 'destroyed';
+
     const actor: FighterActor = {
       id,
-      index: i,
+      index,
       mesh,
       thrusterPlumes,
       entity,
       velocity: new THREE.Vector3(0, 0, -24),
-      speed: 24 + (i % 3) * 2.2, // Deliberate, cinematic capital-escort cruising speed
+      speed: 24 + (index % 3) * 2.2, // Deliberate, cinematic capital-escort cruising speed
       patrolPhase: phase,
       patrolRadiusX: rx,
       patrolRadiusZ: rz,
       patrolHeight: h,
-      fireCooldown: 0.6 + i * 0.25,
+      fireCooldown: 0.6 + (index % 5) * 0.25,
       evadeTimer: 0,
       targetId: null,
-      flightState: isCap ? 'cap' : 'deployed',
+      flightState,
       animTimer: 0,
       headingAngle: -Math.PI * 0.5,
       slotOffset: 0,
@@ -199,7 +213,20 @@ export function createCombatManager(
     };
     fighters.push(actor);
     fighterMap.set(id, actor);
-  }
+    return actor;
+  };
+
+  const syncFighterPoolActors = (): void => {
+    const pool = store.getSnapshot().fighterPool;
+    for (let i = 0; i < pool.length; i++) {
+      const unit = pool[i];
+      if (!fighterMap.has(unit.id)) {
+        createFighterActor(unit, i, pool.length);
+      }
+    }
+  };
+
+  syncFighterPoolActors();
 
   // React to Flight Commander launch, recovery, and hangar deck fabrication/repair launches
   store.onFlightOpsVisual((ev) => {
@@ -279,6 +306,7 @@ export function createCombatManager(
     }
 
     if (ev.kind === 'deckLaunch') {
+      syncFighterPoolActors();
       const f = fighterMap.get(ev.fighterId);
       if (!f) return;
       const laneX = f.index % 2 === 0 ? -5.8 : 5.8;
@@ -297,8 +325,16 @@ export function createCombatManager(
     }
   });
 
-  const pickAttackWaypoint = (): THREE.Vector3 => {
+  const pickAttackWaypoint = (carrierFocus = false): THREE.Vector3 => {
     const c = WORLD_CONFIG.carrierCenter;
+    if (carrierFocus) {
+      // Aggressive close-to-mid strafing runs lining up directly on the carrier hull & bridge!
+      return new THREE.Vector3(
+        c.x + (Math.random() - 0.5) * 120,
+        c.y + 18 + Math.random() * 34,
+        c.z - 55 - Math.random() * 75,
+      );
+    }
     // Wide, graceful attack passes across the forward sky & flanks (strictly ahead of bridge!)
     return new THREE.Vector3(
       c.x + (Math.random() - 0.5) * 185,
@@ -459,6 +495,15 @@ export function createCombatManager(
       const initialDir = c.clone().sub(spawnPos).normalize();
       const speed = (isHeavy ? 17 : 20.5) + Math.random() * 4.5;
 
+      const carrierFocusBias = isLawless ? (isHeavy ? 0.92 : 0.72) : isHeavy ? 0.65 : 0.45;
+      const archetypeLabel = isHeavy
+        ? isLawless
+          ? 'Syndicate Pirate Gunship'
+          : 'Heavy Raider Gunship'
+        : isLawless
+          ? 'Syndicate Interceptor'
+          : 'Raider Skirmisher';
+
       const actor: RaiderActor = {
         id,
         mesh,
@@ -479,9 +524,11 @@ export function createCombatManager(
         timeSinceHit: 0,
         shieldFlash: 0.45, // Brief shimmer as shields power on after warp-in
         damageSparkTimer: 0,
-        waypoint: pickAttackWaypoint(),
-        fireCooldown: (isLawless ? 1.8 : 2.4) + Math.random() * 2.2,
+        waypoint: pickAttackWaypoint(Math.random() < carrierFocusBias),
+        fireCooldown: (isLawless ? 1.1 : 1.7) + Math.random() * 1.4,
         isHeavy,
+        archetypeLabel,
+        carrierFocusBias,
         applyDamage(amount: number, hitPos: THREE.Vector3) {
           if (!this.alive) return;
           this.timeSinceHit = 0;
@@ -530,7 +577,7 @@ export function createCombatManager(
     raidBannerTimer = 5.5;
     store.setNavigatorBanner(
       isLawless
-        ? `RED ALERT — SYNDICATE WOLFPACK INBOUND (${count} HOSTILES)`
+        ? `RED ALERT — SYNDICATE WOLFPACK INBOUND (${count} HOSTILES TARGETING HULL)`
         : `TACTICAL ALERT — RAIDER SKIRMISHERS ON APPROACH (${count} HOSTILES)`,
       isLawless ? 'red' : 'amber',
     );
@@ -545,6 +592,27 @@ export function createCombatManager(
     autoWaveTimer =
       meta.initialWaveDelay > 0 ? meta.initialWaveDelay : Number.POSITIVE_INFINITY;
     syncStats();
+  };
+
+  const resetForNewRun = (startSector: SectorNode): void => {
+    clearTransientUnits();
+    raidersDestroyed = 0;
+    waveCount = 0;
+    nextRaiderSeq = 1;
+    nextFreighterSeq = 1;
+
+    // Dispose all existing fighter meshes cleanly before rebuilding standard wing
+    for (let i = fighters.length - 1; i >= 0; i--) {
+      const f = fighters[i];
+      group.remove(f.mesh);
+      store.unregisterEntity(f.id);
+      disposeGroup(f.mesh);
+    }
+    fighters.length = 0;
+    fighterMap.clear();
+
+    syncFighterPoolActors();
+    applySector(startSector);
   };
 
   store.onSpawnWave(spawnRaiderWave);
@@ -614,16 +682,30 @@ export function createCombatManager(
     },
     clearTransientUnits,
     applySector,
+    resetForNewRun,
     update(dt: number, elapsed: number) {
       const snap = store.getSnapshot();
       const travelState = snap.travelState;
       const inTransit = travelState === 'spooling' || travelState === 'warping';
+      const combatActive = snap.runPhase === 'active' && !snap.isDocked;
       const c = WORLD_CONFIG.carrierCenter;
 
-      // Auto-clear raid alert / all-clear banners when idle (never clobber Flight Ops debriefs)
+      // Keep dynamic fighter actors synced if bays expanded
+      if (snap.fighterPool.length > fighters.length) {
+        syncFighterPoolActors();
+      }
+
+      // Auto-clear raid alert / all-clear banners when idle (never clobber Flight Ops or Red Alerts)
       if (raidBannerTimer > 0 && travelState === 'idle') {
         raidBannerTimer -= dt;
-        if (raidBannerTimer <= 0 && snap.navigatorBanner?.tag !== 'FLIGHT COMMS') {
+        const tag = snap.navigatorBanner?.tag;
+        if (
+          raidBannerTimer <= 0 &&
+          tag !== 'FLIGHT COMMS' &&
+          tag !== 'RED ALERT' &&
+          tag !== 'ENGINEERING' &&
+          tag !== 'STATION COMMS'
+        ) {
           store.setNavigatorBanner(null);
         }
       }
@@ -673,7 +755,7 @@ export function createCombatManager(
       }
 
       // 1. Sector-Driven Auto-Spawn of Hostile Raider Waves (only when perimeter is clear & idle)
-      if (!inTransit && travelState === 'idle' && snap.autoSpawnRaiders) {
+      if (combatActive && !inTransit && travelState === 'idle' && snap.autoSpawnRaiders) {
         const meta = SECTOR_TIER_META[snap.currentSector.type];
         if (meta.raiderIntervalMax > 0 && raiders.length === 0) {
           autoWaveTimer -= dt;
@@ -698,7 +780,7 @@ export function createCombatManager(
       }
       if (removedAny) {
         syncStats();
-        if (raidActive && raiders.length === 0 && travelState === 'idle') {
+        if (raidActive && raiders.length === 0 && travelState === 'idle' && combatActive) {
           raidActive = false;
           raidBannerTimer = 4.5;
           store.setNavigatorBanner('THREAT NEUTRALIZED — PERIMETER SECURE', 'cyan');
@@ -723,13 +805,14 @@ export function createCombatManager(
         }
       }
 
-      // 4. Update Hostile Raiders (measured sweeping passes + shields + hull damage sparks)
+      // 4. Update Hostile Raiders (active carrier attack runs + shields + hull damage sparks)
       if (!streamingOut) {
+        const isLawless = snap.currentSector.type === 'lawless';
         for (let i = 0; i < raiders.length; i++) {
           const r = raiders[i];
 
           if (r.mesh.position.distanceTo(r.waypoint) < 28) {
-            r.waypoint.copy(pickAttackWaypoint());
+            r.waypoint.copy(pickAttackWaypoint(Math.random() < r.carrierFocusBias));
           }
 
           // Keep raiders strictly clear of the bridge tower & aft blind zone
@@ -778,23 +861,56 @@ export function createCombatManager(
             }
           }
 
+          // Active carrier hull bombardment when hostiles close into firing range
           r.fireCooldown -= dt;
           const distToCarrier = r.mesh.position.distanceTo(c);
-          if (!inTransit && r.fireCooldown <= 0 && distToCarrier < 230 && distToCarrier > 42) {
-            r.fireCooldown = 2.4 + Math.random() * 2.4;
-            const aimPoint = new THREE.Vector3(
-              c.x + (Math.random() - 0.5) * 24,
-              c.y + (Math.random() - 0.5) * 5,
-              c.z + (Math.random() - 0.5) * 80,
-            );
-            const boltDir = aimPoint.sub(r.mesh.position).normalize();
-            projectiles.spawnTracer(r.mesh.position, boltDir, 'hostile', {
-              speed: 115,
-              damage: 0,
-              color: PALETTE.hostileRed,
-              length: 4.2,
-            });
-            vfx.spawnMuzzleFlash(r.mesh.position, PALETTE.hostileOrange, 0.9);
+          const maxFireRange = isLawless ? 265 : 235;
+          if (
+            combatActive &&
+            !inTransit &&
+            r.fireCooldown <= 0 &&
+            distToCarrier < maxFireRange &&
+            distToCarrier > 38
+          ) {
+            const baseCd = r.isHeavy
+              ? isLawless
+                ? 1.45
+                : 2.05
+              : isLawless
+                ? 1.75
+                : 2.35;
+            r.fireCooldown = baseCd + Math.random() * (isLawless ? 1.05 : 1.55);
+
+            // Heavy gunships unleash twin heavy plasma bolts; interceptors fire accurate hull-directed shots
+            const salvoCount = r.isHeavy ? 2 : 1;
+            const boltDamage = r.isHeavy
+              ? isLawless
+                ? 24
+                : 18
+              : isLawless
+                ? 16
+                : 12;
+
+            for (let s = 0; s < salvoCount; s++) {
+              const lateralOffset = salvoCount === 2 ? (s === 0 ? -2.2 : 2.2) : 0;
+              const muzzlePos = r.mesh.position
+                .clone()
+                .add(new THREE.Vector3(lateralOffset, 0, 0));
+              const aimPoint = new THREE.Vector3(
+                c.x + (Math.random() - 0.5) * 20,
+                c.y + (Math.random() - 0.5) * 6,
+                c.z + (Math.random() - 0.5) * 74,
+              );
+              const boltDir = aimPoint.sub(muzzlePos).normalize();
+              projectiles.spawnTracer(muzzlePos, boltDir, 'hostile', {
+                speed: r.isHeavy ? 132 : 122,
+                damage: boltDamage,
+                color: r.isHeavy ? 0xff4060 : PALETTE.hostileRed,
+                length: r.isHeavy ? 5.4 : 4.2,
+                attackerLabel: r.archetypeLabel,
+              });
+            }
+            vfx.spawnMuzzleFlash(r.mesh.position, PALETTE.hostileOrange, r.isHeavy ? 1.25 : 0.9);
           }
 
           r.entity.position.copy(r.mesh.position);

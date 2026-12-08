@@ -71,16 +71,22 @@ export const CAMERA_PRESETS: Record<CameraPreset, CameraPresetPose> = {
     pitch: -0.2,
     fov: 50,
   },
+  station: {
+    position: new THREE.Vector3(0.65, 2.75, 2.2),
+    yaw: -0.28,
+    pitch: 0.04,
+    fov: 52,
+  },
 };
 
 /**
  * Six deck-edge capital turrets clearly framed out the panoramic viewport.
- * Aft & Fore pairs: Twin Chainguns (rapid amber tracer bursts).
- * Mid pair: Heavy Beam Laser Batteries (sustained cyan-white beams).
+ * Grouped into 3 paired hardpoint slots (aft, mid, fore) that can be swapped at Safe-Harbor stations.
  */
 export const CARRIER_TURRET_MOUNTS: TurretMountConfig[] = [
   {
     id: 'turret-port-aft',
+    slot: 'aft',
     side: 'port',
     weaponType: 'chaingun',
     position: new THREE.Vector3(-16.5, -4.6, -48),
@@ -88,6 +94,7 @@ export const CARRIER_TURRET_MOUNTS: TurretMountConfig[] = [
   },
   {
     id: 'turret-stbd-aft',
+    slot: 'aft',
     side: 'starboard',
     weaponType: 'chaingun',
     position: new THREE.Vector3(16.5, -4.6, -48),
@@ -95,6 +102,7 @@ export const CARRIER_TURRET_MOUNTS: TurretMountConfig[] = [
   },
   {
     id: 'turret-port-mid',
+    slot: 'mid',
     side: 'port',
     weaponType: 'beam',
     position: new THREE.Vector3(-14.2, -4.4, -82),
@@ -102,6 +110,7 @@ export const CARRIER_TURRET_MOUNTS: TurretMountConfig[] = [
   },
   {
     id: 'turret-stbd-mid',
+    slot: 'mid',
     side: 'starboard',
     weaponType: 'beam',
     position: new THREE.Vector3(14.2, -4.4, -82),
@@ -109,6 +118,7 @@ export const CARRIER_TURRET_MOUNTS: TurretMountConfig[] = [
   },
   {
     id: 'turret-port-fore',
+    slot: 'fore',
     side: 'port',
     weaponType: 'chaingun',
     position: new THREE.Vector3(-11.4, -4.6, -118),
@@ -116,12 +126,73 @@ export const CARRIER_TURRET_MOUNTS: TurretMountConfig[] = [
   },
   {
     id: 'turret-stbd-fore',
+    slot: 'fore',
     side: 'starboard',
     weaponType: 'chaingun',
     position: new THREE.Vector3(11.4, -4.6, -118),
     baseYaw: -0.08,
   },
 ];
+
+export const DEFAULT_HARDPOINT_LOADOUT = {
+  aft: 'chaingun' as const,
+  mid: 'beam' as const,
+  fore: 'chaingun' as const,
+};
+
+export const CARRIER_DEFENSE_CONFIG = {
+  baseMaxShield: 400,
+  baseMaxHull: 500,
+  shieldRegenDelaySec: 8.0,
+  baseShieldRegenRate: 18,
+  shieldArrayMaxLevel: 3,
+  shieldArrayShieldBonus: 150,
+  shieldArrayRegenBonus: 8,
+  hullPlatingMaxLevel: 3,
+  hullPlatingHullBonus: 150,
+  fighterBayMaxLevel: 2,
+  fighterBaySlotsPerLevel: 2,
+  baseMaxFighters: 5,
+  maxUtilityDrones: 4,
+  maxMiningSkiffs: 4,
+  droneShieldRegenBonus: 4,
+  droneHullPatchRate: 1.5,
+  droneHullPatchCapRatio: 0.4,
+  miningSkiffYieldBonus: 0.12,
+  destructionSequenceSec: 3.6,
+} as const;
+
+export const STATION_REFIT_CONFIG = {
+  hullPatchAmount: 150,
+  hullCreditCostPer100Hp: 55,
+  hullSalvageCostPer100Hp: 22,
+  shieldRechargeCredits: 40,
+  shieldRechargeSalvage: 15,
+  instantHangarRepairCreditsPerShip: 35,
+  fighterPurchaseCost: { credits: 130, salvage: 30, ore: 15 },
+  utilityDroneCost: { credits: 110, salvage: 35, ore: 25 },
+  miningSkiffCost: { credits: 120, salvage: 25, ore: 40 },
+  hardpointSwapCost: {
+    chaingun: { credits: 85, salvage: 45, ore: 25 },
+    beam: { credits: 115, salvage: 60, ore: 40 },
+  },
+  upgradeCosts: {
+    shieldArray: [
+      { credits: 160, salvage: 75, ore: 45 },
+      { credits: 260, salvage: 130, ore: 80 },
+      { credits: 390, salvage: 200, ore: 125 },
+    ],
+    hullPlating: [
+      { credits: 150, salvage: 80, ore: 60 },
+      { credits: 250, salvage: 140, ore: 105 },
+      { credits: 380, salvage: 215, ore: 160 },
+    ],
+    fighterBay: [
+      { credits: 220, salvage: 110, ore: 75 },
+      { credits: 360, salvage: 185, ore: 130 },
+    ],
+  },
+} as const;
 
 export const PALETTE = {
   // Bridge interior

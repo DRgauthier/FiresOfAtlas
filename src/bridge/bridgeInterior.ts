@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { PALETTE, WORLD_CONFIG } from '../core/config';
+import type { GameStore } from '../core/state';
 import type { Updatable } from '../core/types';
 
 export interface BridgeInteriorSystem extends Updatable {
@@ -7,9 +8,27 @@ export interface BridgeInteriorSystem extends Updatable {
   holotableCollider: THREE.Object3D;
   holotableHighlight: THREE.Mesh;
   setHolotableHighlighted: (active: boolean) => void;
+  triggerHullImpactBurst: () => void;
+  resetVisuals: () => void;
 }
 
-export function createBridgeInterior(): BridgeInteriorSystem {
+interface BridgeSpark {
+  mesh: THREE.Mesh;
+  velocity: THREE.Vector3;
+  age: number;
+  maxAge: number;
+}
+
+interface BridgeSmokePuff {
+  sprite: THREE.Sprite;
+  baseX: number;
+  baseZ: number;
+  phase: number;
+  riseSpeed: number;
+  baseScale: number;
+}
+
+export function createBridgeInterior(store: GameStore): BridgeInteriorSystem {
   const group = new THREE.Group();
   group.name = 'BridgeInterior';
 
@@ -309,7 +328,125 @@ export function createBridgeInterior(): BridgeInteriorSystem {
   overheadFill.position.set(0, 4.6, 2.2);
   group.add(overheadFill);
 
+  // 6. Milestone 4: Red Alert Flashing Cockpit Lights & Emergency Warning Strips
+  const alertLightPort = new THREE.PointLight(0xff241c, 0, 15, 1.4);
+  alertLightPort.position.set(-4.6, 4.4, -2.5);
+  group.add(alertLightPort);
+
+  const alertLightStbd = new THREE.PointLight(0xff241c, 0, 15, 1.4);
+  alertLightStbd.position.set(4.6, 4.4, -2.5);
+  group.add(alertLightStbd);
+
+  const alertBarMat = new THREE.MeshStandardMaterial({
+    color: 0xff2b22,
+    emissive: 0xff2218,
+    emissiveIntensity: 0,
+    roughness: 0.3,
+    flatShading: true,
+  });
+  for (const side of [-1, 1] as const) {
+    const alertBar = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.45, 0.14), alertBarMat);
+    alertBar.position.set(side * 5.28, 3.65, -4.08);
+    alertBar.rotation.z = side * 0.1;
+    group.add(alertBar);
+  }
+
+  // 7. Milestone 4: Progressive Hull Damage Electrical Sparks & Smoky Volumetric Plumes
+  const sparkGeo = new THREE.BoxGeometry(0.035, 0.035, 0.18);
+  const sparks: BridgeSpark[] = [];
+  const sparkEmitters = [
+    new THREE.Vector3(-4.2, 4.6, -3.5),
+    new THREE.Vector3(4.2, 4.6, -3.5),
+    new THREE.Vector3(-2.6, 1.15, -3.8),
+    new THREE.Vector3(2.8, 1.15, -3.8),
+    new THREE.Vector3(0.0, 4.75, -2.8),
+  ];
+
+  const spawnBridgeSparkBurst = (count = 10): void => {
+    const origin = sparkEmitters[Math.floor(Math.random() * sparkEmitters.length)];
+    for (let i = 0; i < count; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: i % 3 === 0 ? 0xfff2c2 : 0xff9438,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(sparkGeo, mat);
+      mesh.position.copy(origin);
+      const vel = new THREE.Vector3(
+        (Math.random() - 0.5) * 3.4,
+        -0.5 - Math.random() * 2.2,
+        0.5 + Math.random() * 2.4,
+      );
+      mesh.lookAt(origin.clone().add(vel));
+      group.add(mesh);
+      sparks.push({
+        mesh,
+        velocity: vel,
+        age: 0,
+        maxAge: 0.35 + Math.random() * 0.38,
+      });
+    }
+  };
+
+  // Soft procedural radial smoke puff texture for volumetric cockpit haze on hull damage
+  const smokeCanvas = document.createElement('canvas');
+  smokeCanvas.width = 128;
+  smokeCanvas.height = 128;
+  const sctx = smokeCanvas.getContext('2d');
+  if (sctx) {
+    const grad = sctx.createRadialGradient(64, 64, 6, 64, 64, 60);
+    grad.addColorStop(0.0, 'rgba(65, 74, 88, 0.72)');
+    grad.addColorStop(0.45, 'rgba(38, 44, 54, 0.38)');
+    grad.addColorStop(1.0, 'rgba(18, 22, 28, 0.0)');
+    sctx.fillStyle = grad;
+    sctx.fillRect(0, 0, 128, 128);
+  }
+  const smokeTexture = new THREE.CanvasTexture(smokeCanvas);
+  const smokePuffs: BridgeSmokePuff[] = [];
+  const smokeOrigins = [
+    { x: -3.8, z: -3.2 },
+    { x: 3.8, z: -3.2 },
+    { x: -2.2, z: -3.7 },
+    { x: 2.3, z: -3.6 },
+    { x: -4.9, z: -1.1 },
+    { x: 4.9, z: -1.1 },
+    { x: -1.4, z: -3.9 },
+    { x: 1.5, z: -3.9 },
+  ];
+  for (let i = 0; i < smokeOrigins.length; i++) {
+    const mat = new THREE.SpriteMaterial({
+      map: smokeTexture,
+      color: 0x8e9bab,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.visible = false;
+    group.add(sprite);
+    smokePuffs.push({
+      sprite,
+      baseX: smokeOrigins[i].x,
+      baseZ: smokeOrigins[i].z,
+      phase: i * 0.87,
+      riseSpeed: 0.24 + (i % 3) * 0.08,
+      baseScale: 1.9 + (i % 4) * 0.55,
+    });
+  }
+
   let highlightTargetOpacity = 0;
+  let passiveSparkTimer = 1.2;
+
+  const clearSparks = (): void => {
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const s = sparks[i];
+      group.remove(s.mesh);
+      (s.mesh.material as THREE.Material).dispose();
+    }
+    sparks.length = 0;
+  };
 
   return {
     group,
@@ -318,13 +455,130 @@ export function createBridgeInterior(): BridgeInteriorSystem {
     setHolotableHighlighted(active: boolean) {
       highlightTargetOpacity = active ? 0.85 : 0.0;
     },
+    triggerHullImpactBurst() {
+      spawnBridgeSparkBurst(14);
+      spawnBridgeSparkBurst(10);
+    },
+    resetVisuals() {
+      clearSparks();
+      alertLightPort.intensity = 0;
+      alertLightStbd.intensity = 0;
+      alertBarMat.emissiveIntensity = 0;
+      for (const puff of smokePuffs) {
+        puff.sprite.visible = false;
+        (puff.sprite.material as THREE.SpriteMaterial).opacity = 0;
+      }
+      passiveSparkTimer = 1.2;
+    },
     update(dt: number, elapsed: number) {
-      // Gentle living pulse on holotable core light
-      holoLight.intensity = 3.1 + Math.sin(elapsed * 2.4) * 0.3;
-      emitterCoreMat.emissiveIntensity = 0.68 + Math.sin(elapsed * 2.8) * 0.12;
+      const snap = store.getSnapshot();
+      const hullRatio = snap.carrierMaxHull > 0 ? snap.carrierHull / snap.carrierMaxHull : 0;
+      const isDestroying = snap.runPhase === 'destroying';
+      const isLost = snap.runPhase === 'lost';
+      const redAlertActive =
+        snap.shieldsCollapsed || hullRatio <= 0.35 || isDestroying;
+
+      // Flicker & catastrophic blackout power factor
+      let powerFactor = 1.0;
+      if (isLost) {
+        powerFactor = 0.02;
+      } else if (isDestroying) {
+        const blackoutFade = Math.max(0, 1 - snap.destructionProgress * 1.45);
+        const strobe = Math.sin(elapsed * 42) > 0.15 ? 1 : 0.12;
+        powerFactor = blackoutFade * strobe;
+      } else if (snap.uiFlickerIntensity > 0.08) {
+        powerFactor = 1.0 - snap.uiFlickerIntensity * (0.25 + Math.random() * 0.35);
+      }
+
+      // Gentle living pulse on holotable core light (dims/flickers on damage & blackout)
+      holoLight.intensity = (3.1 + Math.sin(elapsed * 2.4) * 0.3) * powerFactor;
+      overheadFill.intensity = (redAlertActive ? 1.15 : 2.0) * powerFactor;
+      emitterCoreMat.emissiveIntensity = (0.68 + Math.sin(elapsed * 2.8) * 0.12) * powerFactor;
+      emitterRingMat.emissiveIntensity = 0.65 * powerFactor;
+      cyanStripMat.emissiveIntensity = 0.65 * powerFactor;
+      amberStripMat.emissiveIntensity = 0.72 * powerFactor;
+
+      // Red alert flashing cockpit lights & bulkhead warning bars
+      if (redAlertActive && !isLost) {
+        const pulseRate = isDestroying ? 14.0 : hullRatio <= 0.3 ? 8.5 : 5.8;
+        const pulse = 0.5 + 0.5 * Math.sin(elapsed * pulseRate);
+        const peakIntensity = isDestroying
+          ? Math.max(0, (1 - snap.destructionProgress * 1.1)) * 7.5
+          : hullRatio <= 0.3
+            ? 6.2
+            : 4.5;
+        alertLightPort.intensity = pulse * peakIntensity;
+        alertLightStbd.intensity = (1 - pulse * 0.35) * peakIntensity;
+        alertBarMat.emissiveIntensity = 0.5 + pulse * 2.8;
+      } else {
+        alertLightPort.intensity += (0 - alertLightPort.intensity) * Math.min(1, dt * 6);
+        alertLightStbd.intensity += (0 - alertLightStbd.intensity) * Math.min(1, dt * 6);
+        alertBarMat.emissiveIntensity += (0 - alertBarMat.emissiveIntensity) * Math.min(1, dt * 6);
+      }
+
+      // Progressive bridge electrical sparks when hull < 75% (or during catastrophic failure)
+      if ((hullRatio < 0.75 || isDestroying) && !isLost) {
+        passiveSparkTimer -= dt;
+        if (passiveSparkTimer <= 0) {
+          const baseInterval = isDestroying
+            ? 0.22
+            : hullRatio < 0.3
+              ? 0.55
+              : hullRatio < 0.55
+                ? 1.15
+                : 2.1;
+          passiveSparkTimer = baseInterval + Math.random() * baseInterval * 0.65;
+          spawnBridgeSparkBurst(isDestroying ? 14 : hullRatio < 0.35 ? 10 : 6);
+        }
+      }
+
+      // Update active bridge sparks (with gravity bounce)
+      for (let i = sparks.length - 1; i >= 0; i--) {
+        const s = sparks[i];
+        s.age += dt;
+        const t = s.age / s.maxAge;
+        if (t >= 1) {
+          group.remove(s.mesh);
+          (s.mesh.material as THREE.Material).dispose();
+          sparks.splice(i, 1);
+        } else {
+          s.velocity.y -= 6.5 * dt;
+          s.mesh.position.addScaledVector(s.velocity, dt);
+          if (s.mesh.position.y < 0.08) {
+            s.mesh.position.y = 0.08;
+            s.velocity.y *= -0.35;
+          }
+          (s.mesh.material as THREE.MeshBasicMaterial).opacity = 1 - t;
+        }
+      }
+
+      // Update volumetric smoky haze sprites as direct hull damage escalates (< 70% hull)
+      const smokeIntensity = isDestroying
+        ? 0.62
+        : hullRatio < 0.7
+          ? THREE.MathUtils.clamp((0.7 - hullRatio) / 0.55, 0, 1) * 0.45
+          : 0;
+      for (let i = 0; i < smokePuffs.length; i++) {
+        const p = smokePuffs[i];
+        const mat = p.sprite.material as THREE.SpriteMaterial;
+        if (smokeIntensity <= 0.01 || isLost) {
+          p.sprite.visible = false;
+          mat.opacity = 0;
+          continue;
+        }
+        p.sprite.visible = true;
+        const cycle = (elapsed * p.riseSpeed + p.phase) % 1;
+        const y = 0.65 + cycle * 3.1;
+        const sway = Math.sin(elapsed * 0.9 + p.phase * 2.0) * 0.55;
+        p.sprite.position.set(p.baseX + sway, y, p.baseZ + cycle * 0.65);
+        const s = p.baseScale * (0.65 + cycle * 0.95);
+        p.sprite.scale.set(s, s, 1);
+        const env = Math.sin(cycle * Math.PI);
+        mat.opacity = env * smokeIntensity;
+      }
 
       const mat = holotableHighlight.material as THREE.MeshBasicMaterial;
-      mat.opacity += (highlightTargetOpacity - mat.opacity) * Math.min(1, dt * 10);
+      mat.opacity += (highlightTargetOpacity * powerFactor - mat.opacity) * Math.min(1, dt * 10);
       holotableHighlight.rotation.z = elapsed * 0.35;
     },
   };

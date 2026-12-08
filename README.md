@@ -4,10 +4,12 @@ First-person capital ship command bridge and tactical space combat game built wi
 
 ## Features
 
-- **First-Person Command Bridge**: Interactive capital ship bridge with commander camera controls, stylized crew stations, and a live 3D tactical holotable.
-- **Autonomous Space Combat**: Carrier hull defense with 6 deck turrets, fighters, raiders, freighters, projectiles, shield impact effects, and bloom post-processing.
+- **First-Person Command Bridge**: Interactive capital ship bridge with commander camera controls, stylized crew stations, a live 3D tactical holotable with rim engineering telemetry, and progressive cockpit damage visuals (flashing red alert lights, sparks, smoke, and screen flicker).
+- **Autonomous Space Combat & Carrier Damage Model**: Layered Carrier Shield & Hull pools with 8+ second out-of-fire shield regeneration, shield collapse klaxon alerts, lethal hostile interceptor/gunship carrier attacks, and 6 modular deck turrets.
 - **Warp Transit & Galaxy Navigation**: Interactive Navigator Galaxy Map modal with real-time warp travel and sector-adaptive asteroid/derelict fields.
 - **Flight Operations & Hangar Deployment**: Flight Commander modal for squadron fabrication, hangar ops, and real-time deployments.
+- **Safe-Harbor Station Docking & Refits**: Civilized Core orbital stations offering hull repair, shield capacitor recharge, fighter/drone/mining skiff requisition, turret hardpoint swaps (Heavy PD Chainguns vs. Long-Range Beam Turrets), and core carrier upgrades.
+- **Permadeath & Run Reset Cycle**: Catastrophic hull failure sequence (bridge blackout, structural alarms, white-out), detailed "Vessel Lost" career summary, automatic local run persistence, and clean leak-free career run resets.
 
 ## Controls
 
@@ -17,7 +19,8 @@ First-person capital ship command bridge and tactical space combat game built wi
 | Tactical Holotable View | `2` |
 | Navigator Station (Galaxy Map) | `3` |
 | Flight Commander Station (Flight Ops) | `4` |
-| Close Crew Panel | `Esc` |
+| Dock / Undock Safe-Harbor Station (Civilized Sectors) | `5` |
+| Close Crew Panel / Undock | `Esc` |
 | Rotate View / Holotable | Click + Drag |
 | Zoom Holotable | Mouse Wheel |
 | Toggle Fullscreen (Desktop App) | `F11` or `Alt + Enter` |

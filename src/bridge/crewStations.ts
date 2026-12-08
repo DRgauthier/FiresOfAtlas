@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { PALETTE, WORLD_CONFIG } from '../core/config';
+import type { GameStore } from '../core/state';
 import type { CrewStationId, Updatable } from '../core/types';
 
 export interface CrewStationsSystem extends Updatable {
@@ -17,6 +18,7 @@ interface CrewRig {
   torso: THREE.Group;
   highlightRing: THREE.Mesh;
   screenMat: THREE.MeshStandardMaterial;
+  stationLight: THREE.PointLight;
   labelAnchor: THREE.Vector3;
   baseHeadYaw: number;
   hoverTarget: number;
@@ -245,6 +247,7 @@ function buildCrewStation(
       torso,
       highlightRing,
       screenMat,
+      stationLight,
       labelAnchor,
       baseHeadYaw: 0,
       hoverTarget: 0,
@@ -254,7 +257,7 @@ function buildCrewStation(
   };
 }
 
-export function createCrewStations(): CrewStationsSystem {
+export function createCrewStations(store: GameStore): CrewStationsSystem {
   const group = new THREE.Group();
   group.name = 'CrewStations';
 
@@ -297,6 +300,11 @@ export function createCrewStations(): CrewStationsSystem {
       return rigs[station].labelAnchor;
     },
     update(dt: number, elapsed: number) {
+      const snap = store.getSnapshot();
+      const hullRatio = snap.carrierMaxHull > 0 ? snap.carrierHull / snap.carrierMaxHull : 0;
+      const isDestroying = snap.runPhase === 'destroying';
+      const isLost = snap.runPhase === 'lost';
+
       const list = [rigs.navigator, rigs.flightCommander];
       for (let i = 0; i < list.length; i++) {
         const rig = list[i];
@@ -314,15 +322,31 @@ export function createCrewStations(): CrewStationsSystem {
             : Math.sin(phase * 0.75) * 0.24;
         rig.head.rotation.y += (targetHeadYaw - rig.head.rotation.y) * Math.min(1, dt * 4.5);
 
-        // Animate highlight halo & screen brightness
-        const desiredOpacity = rig.isActive ? 0.85 : rig.hoverTarget * 0.65;
+        // Animate highlight halo & screen brightness (with progressive damage flicker / blackout)
+        let screenPower = 1.0;
+        if (isLost) {
+          screenPower = 0.0;
+        } else if (isDestroying) {
+          const fade = Math.max(0, 1 - snap.destructionProgress * 1.35);
+          screenPower = fade * (Math.sin(elapsed * 38 + i * 2) > 0.1 ? 1.0 : 0.06);
+        } else if (snap.uiFlickerIntensity > 0.05 || hullRatio < 0.55) {
+          const baseJitter = hullRatio < 0.55 ? (0.55 - hullRatio) * 0.65 : 0;
+          const chance = Math.min(0.65, snap.uiFlickerIntensity * 0.75 + baseJitter);
+          if (Math.sin(elapsed * 33 + i * 7.3) * 0.5 + 0.5 < chance * 0.35) {
+            screenPower = 0.18;
+          }
+        }
+
+        const desiredOpacity = (rig.isActive ? 0.85 : rig.hoverTarget * 0.65) * screenPower;
         const ringMat = rig.highlightRing.material as THREE.MeshBasicMaterial;
         ringMat.opacity += (desiredOpacity - ringMat.opacity) * Math.min(1, dt * 10);
         rig.highlightRing.rotation.z = elapsed * 0.45 * (i === 0 ? 1 : -1);
 
-        const desiredScreenGlow = rig.isActive ? 0.85 : rig.hoverTarget > 0.5 ? 0.72 : 0.52;
+        const desiredScreenGlow =
+          (rig.isActive ? 0.85 : rig.hoverTarget > 0.5 ? 0.72 : 0.52) * screenPower;
         rig.screenMat.emissiveIntensity +=
-          (desiredScreenGlow - rig.screenMat.emissiveIntensity) * Math.min(1, dt * 8);
+          (desiredScreenGlow - rig.screenMat.emissiveIntensity) * Math.min(1, dt * 14);
+        rig.stationLight.intensity = 1.45 * screenPower;
       }
     },
   };
