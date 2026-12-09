@@ -5,13 +5,27 @@ export type CameraPreset =
   | 'holotable'
   | 'navigator'
   | 'flightCommander'
-  | 'station';
+  | 'station'
+  | 'quarters';
 
 export type CrewStationId = 'navigator' | 'flightCommander';
 
-export type InteractiveTarget = CrewStationId | 'holotable';
+export type InteractiveTarget =
+  | CrewStationId
+  | 'holotable'
+  | 'quartersDoor'
+  | 'quartersTerminal';
 
-export type EntityKind = 'carrier' | 'fighter' | 'raider' | 'asteroid' | 'freighter' | 'derelict';
+export type EntityKind =
+  | 'carrier'
+  | 'fighter'
+  | 'raider'
+  | 'capital'
+  | 'miningDrone'
+  | 'alliedStation'
+  | 'asteroid'
+  | 'freighter'
+  | 'derelict';
 
 export type TurretWeaponType = 'chaingun' | 'beam';
 
@@ -24,6 +38,70 @@ export type SectorType = 'civilized' | 'frontier' | 'lawless';
 export type TravelState = 'idle' | 'spooling' | 'warping' | 'arriving';
 
 export type RunPhase = 'active' | 'destroying' | 'lost';
+
+export type HoloViewMode = 'sector' | 'local';
+
+export type SectorWaypointType =
+  | 'asteroid_cluster'
+  | 'station_skirmish'
+  | 'friendly_station'
+  | 'salvage_field'
+  | 'patrol_threat';
+
+export interface SectorWaypoint {
+  id: string;
+  code: string;
+  name: string;
+  type: SectorWaypointType;
+  /** 2D tactical plane coordinates in range [-950, 950] */
+  x: number;
+  z: number;
+  description: string;
+  threatLevel: 1 | 2 | 3 | 4 | 5;
+  oreRichness: 1 | 2 | 3 | 4 | 5;
+  salvageRichness: 1 | 2 | 3 | 4 | 5;
+  cleared: boolean;
+  hasFriendlyStation: boolean;
+  hasCapitalThreat: boolean;
+}
+
+export interface SublightTransitState {
+  fromWaypointId: string;
+  toWaypointId: string;
+  toWaypointName: string;
+  fromX: number;
+  fromZ: number;
+  toX: number;
+  toZ: number;
+  elapsed: number;
+  duration: number;
+  progress: number;
+}
+
+export interface CapitalTelegraphState {
+  shipId: string;
+  shipName: string;
+  phase: 'idle' | 'charging' | 'firing';
+  chargeProgress: number;
+  chargeRemaining: number;
+  mitigated: boolean;
+  hp: number;
+  maxHp: number;
+  shield: number;
+  maxShield: number;
+}
+
+export interface MiningOpsState {
+  active: boolean;
+  waypointName: string | null;
+  activeDrones: number;
+  maxDrones: number;
+  cycleProgress: number;
+  orePerCycle: number;
+  salvagePerCycle: number;
+  totalExtractedOre: number;
+  totalExtractedSalvage: number;
+}
 
 export interface SectorCoordinates {
   x: number;
@@ -46,10 +124,34 @@ export interface NavigatorBanner {
   id: number;
   text: string;
   tone: 'cyan' | 'amber' | 'red';
-  tag?: 'NAV COMMS' | 'FLIGHT COMMS' | 'ENGINEERING' | 'STATION COMMS' | 'RED ALERT';
+  tag?:
+    | 'NAV COMMS'
+    | 'FLIGHT COMMS'
+    | 'ENGINEERING'
+    | 'STATION COMMS'
+    | 'RED ALERT'
+    | 'TACTICAL'
+    | 'QUARTERS';
 }
 
-export type FighterStatus = 'cap' | 'deployed' | 'damaged' | 'destroyed';
+/**
+ * Granular per-fighter operational status:
+ *  - 'docked': Safely stowed in carrier reserve bay (immune to attrition)
+ *  - 'cap': Active Escort Duty screening the carrier
+ *  - 'strike': Active Strike / Mission / Mining Support duty in-sector
+ *  - 'deployed': Away on an off-screen sector contract
+ *  - 'damaged': Undergoing hangar repair
+ *  - 'destroyed': Lost hull slot
+ */
+export type FighterStatus =
+  | 'docked'
+  | 'cap'
+  | 'strike'
+  | 'deployed'
+  | 'damaged'
+  | 'destroyed';
+
+export type FighterDutyOrder = 'docked' | 'cap' | 'strike';
 
 export interface FighterUnit {
   id: string;
@@ -119,6 +221,9 @@ export interface DeploymentLogEntry {
 export interface CombatDropEvent {
   id: number;
   salvage: number;
+  ore?: number;
+  credits?: number;
+  label?: string;
   worldPos: THREE.Vector3;
 }
 
@@ -129,6 +234,7 @@ export interface CarrierDamageEvent {
   shieldCollapsed: boolean;
   destroyed: boolean;
   attacker: string;
+  mitigated?: boolean;
 }
 
 export type CarrierAlertSeverity = 'info' | 'warning' | 'critical';
@@ -143,6 +249,9 @@ export interface CarrierUpgrades {
   shieldArrayLevel: number;
   hullPlatingLevel: number;
   fighterBayLevel: number;
+  turretCalibrationLevel: number;
+  thrusterDriveLevel: number;
+  miningBayLevel: number;
 }
 
 export interface RunStats {
@@ -152,6 +261,7 @@ export interface RunStats {
   totalOreHauled: number;
   totalCreditsEarned: number;
   enemiesNeutralized: number;
+  capitalShipsDestroyed: number;
   fightersLost: number;
   timeSurvivedSeconds: number;
   causeOfDestruction: string | null;
@@ -166,7 +276,10 @@ export type FlightOpsVisualEvent =
       destroyedIds: string[];
       headingAngle: number;
     }
-  | { kind: 'deckLaunch'; fighterId: string; reason: 'fabricated' | 'repaired' | 'requisitioned' };
+  | { kind: 'deckLaunch'; fighterId: string; reason: 'fabricated' | 'repaired' | 'requisitioned' }
+  | { kind: 'orderLaunch'; fighterId: string; duty: 'cap' | 'strike' }
+  | { kind: 'orderDock'; fighterId: string }
+  | { kind: 'orderDutySwitch'; fighterId: string; duty: 'cap' | 'strike' };
 
 export interface TrackedEntity {
   id: string;
@@ -197,6 +310,7 @@ export interface GameStateSnapshot {
   autoSpawnRaiders: boolean;
   turretAutoFire: boolean;
   hologramRange: number;
+  holoViewMode: HoloViewMode;
   sectorName: string;
   carrierStatus: string;
   currentSector: SectorNode;
@@ -209,6 +323,26 @@ export interface GameStateSnapshot {
   warpShakeIntensity: number;
   navigatorBanner: NavigatorBanner | null;
   warpBlockedMessage: string | null;
+
+  // Phase 5: Expansive 2D Sector Plane & Waypoint Navigation
+  sectorWaypoints: SectorWaypoint[];
+  currentWaypointId: string;
+  selectedWaypointId: string | null;
+  hoveredWaypointId: string | null;
+  carrierPlanePos: { x: number; z: number };
+  sublightTransit: SublightTransitState | null;
+  miningOps: MiningOpsState;
+
+  // Phase 5: Capital Threats, Turret Extension & Combat Grace Buffer
+  capitalTelegraph: CapitalTelegraphState | null;
+  focusFireCapital: boolean;
+  turretDeployProgress: number;
+  turretsExtended: boolean;
+  combatGraceRemaining: number;
+  combatGraceDuration: number;
+  evasiveBurnRemaining: number;
+  evasiveBurnCooldown: number;
+  quartersTerminalOpen: boolean;
 
   // Milestone 3: Economy, Squadron Pool & Off-Screen Deployments
   credits: number;

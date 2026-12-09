@@ -7,6 +7,10 @@ export interface BridgeInteriorSystem extends Updatable {
   group: THREE.Group;
   holotableCollider: THREE.Object3D;
   holotableHighlight: THREE.Mesh;
+  quartersDoorCollider: THREE.Object3D;
+  quartersTerminalCollider: THREE.Object3D;
+  quartersDoorAnchor: THREE.Vector3;
+  quartersTerminalAnchor: THREE.Vector3;
   setHolotableHighlighted: (active: boolean) => void;
   triggerHullImpactBurst: () => void;
   resetVisuals: () => void;
@@ -210,6 +214,158 @@ export function createBridgeInterior(store: GameStore): BridgeInteriorSystem {
   const blastDoor = new THREE.Mesh(new THREE.BoxGeometry(2.6, 3.2, 0.25), metalMid);
   blastDoor.position.set(0, 1.6, 6.35);
   group.add(blastDoor);
+
+  // Interactive Captain's Quarters Hatch on Starboard Bridge Bulkhead (visible when free-looking right)
+  const qDoorGroup = new THREE.Group();
+  qDoorGroup.position.set(7.45, 0, 1.45);
+  qDoorGroup.rotation.y = -Math.PI / 2 + 0.12;
+  group.add(qDoorGroup);
+
+  const qDoorFrame = new THREE.Mesh(new THREE.BoxGeometry(2.2, 3.1, 0.22), metalMid);
+  qDoorFrame.position.set(0, 1.55, 0);
+  qDoorGroup.add(qDoorFrame);
+
+  const qDoorPanel = new THREE.Mesh(new THREE.BoxGeometry(1.75, 2.75, 0.28), hullDark);
+  qDoorPanel.position.set(0, 1.48, 0.04);
+  qDoorGroup.add(qDoorPanel);
+
+  const qDoorHeaderGlow = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.12, 0.32), amberStripMat);
+  qDoorHeaderGlow.position.set(0, 2.95, 0.06);
+  qDoorGroup.add(qDoorHeaderGlow);
+
+  const quartersDoorCollider = new THREE.Mesh(
+    new THREE.BoxGeometry(2.4, 3.2, 0.8),
+    new THREE.MeshBasicMaterial({ visible: false }),
+  );
+  quartersDoorCollider.position.set(0, 1.6, 0.1);
+  quartersDoorCollider.userData.interactiveTarget = 'quartersDoor';
+  qDoorGroup.add(quartersDoorCollider);
+
+  const quartersDoorAnchor = new THREE.Vector3(6.9, 2.65, 1.45);
+
+  // 3b. Phase 5: 3D Captain's Quarters Ready-Room Compartment (behind bridge rear bulkhead z = 7.3..13.2)
+  const quartersGroup = new THREE.Group();
+  quartersGroup.name = 'CaptainsQuartersInterior';
+  group.add(quartersGroup);
+
+  const qWoodMat = new THREE.MeshStandardMaterial({
+    color: 0x2d2420,
+    roughness: 0.62,
+    metalness: 0.25,
+    flatShading: true,
+  });
+  const qPanelMat = new THREE.MeshStandardMaterial({
+    color: 0x1c222e,
+    roughness: 0.7,
+    metalness: 0.45,
+    flatShading: true,
+  });
+  const qTerminalScreenMat = new THREE.MeshStandardMaterial({
+    color: 0x208cb8,
+    emissive: 0x38d9ff,
+    emissiveIntensity: 1.05,
+    roughness: 0.2,
+    flatShading: true,
+  });
+
+  // Floor, ceiling, and enclosure walls
+  const qFloor = new THREE.Mesh(new THREE.BoxGeometry(8.6, 0.25, 6.2), floorMat);
+  qFloor.position.set(0.4, -0.125, 10.2);
+  quartersGroup.add(qFloor);
+
+  const qCeiling = new THREE.Mesh(new THREE.BoxGeometry(8.6, 0.3, 6.2), hullDark);
+  qCeiling.position.set(0.4, 4.1, 10.2);
+  quartersGroup.add(qCeiling);
+
+  const qBackWall = new THREE.Mesh(new THREE.BoxGeometry(8.6, 4.3, 0.35), qPanelMat);
+  qBackWall.position.set(0.4, 2.05, 13.25);
+  quartersGroup.add(qBackWall);
+
+  const qLeftWall = new THREE.Mesh(new THREE.BoxGeometry(0.35, 4.3, 6.2), qPanelMat);
+  qLeftWall.position.set(-3.75, 2.05, 10.2);
+  quartersGroup.add(qLeftWall);
+
+  const qRightWall = new THREE.Mesh(new THREE.BoxGeometry(0.35, 4.3, 6.2), qPanelMat);
+  qRightWall.position.set(4.55, 2.05, 10.2);
+  quartersGroup.add(qRightWall);
+
+  // Decorative warm amber ceiling cove trim
+  const qCove = new THREE.Mesh(new THREE.BoxGeometry(6.4, 0.08, 0.14), amberStripMat);
+  qCove.position.set(0.4, 3.85, 7.45);
+  quartersGroup.add(qCove);
+
+  // Captain's Command Desk facing the quarters camera (-Z end at z = 8.45)
+  const deskTop = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.14, 1.35), qWoodMat);
+  deskTop.position.set(0.65, 0.88, 8.45);
+  quartersGroup.add(deskTop);
+
+  for (const dx of [-1.25, 1.25]) {
+    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.86, 1.15), metalMid);
+    leg.position.set(0.65 + dx, 0.43, 8.45);
+    quartersGroup.add(leg);
+  }
+
+  // Miniature Glowing Holographic Atlas Carrier Model on the Captain's Desk
+  const miniCarrierGroup = new THREE.Group();
+  miniCarrierGroup.position.set(-0.35, 1.22, 8.38);
+  const miniHoloMat = new THREE.MeshBasicMaterial({
+    color: 0x4ae8ff,
+    wireframe: true,
+    transparent: true,
+    opacity: 0.78,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const miniHull = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.1, 0.92), miniHoloMat);
+  miniCarrierGroup.add(miniHull);
+  for (const s of [-1, 1]) {
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.08, 0.64), miniHoloMat);
+    wing.position.set(s * 0.18, 0, 0.04);
+    miniCarrierGroup.add(wing);
+  }
+  const miniPed = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.28, 0.08, 12), metalLight);
+  miniPed.position.set(0, -0.24, 0);
+  miniCarrierGroup.add(miniPed);
+  quartersGroup.add(miniCarrierGroup);
+
+  // Dedicated Captain's Quarters Ship Systems & Refit Upgrade Terminal
+  const terminalGroup = new THREE.Group();
+  terminalGroup.position.set(1.22, 0.96, 8.22);
+  terminalGroup.rotation.y = -0.22;
+  quartersGroup.add(terminalGroup);
+
+  const termStand = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.36, 0.35), metalMid);
+  termStand.position.set(0, 0.18, 0);
+  terminalGroup.add(termStand);
+
+  const termBezel = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.88, 0.08), hullDark);
+  termBezel.position.set(0, 0.72, -0.05);
+  termBezel.rotation.x = -0.12;
+  terminalGroup.add(termBezel);
+
+  const termScreen = new THREE.Mesh(new THREE.BoxGeometry(1.34, 0.74, 0.04), qTerminalScreenMat);
+  termScreen.position.set(0, 0.72, -0.01);
+  termScreen.rotation.x = -0.12;
+  terminalGroup.add(termScreen);
+
+  const quartersTerminalCollider = new THREE.Mesh(
+    new THREE.BoxGeometry(1.75, 1.2, 0.65),
+    new THREE.MeshBasicMaterial({ visible: false }),
+  );
+  quartersTerminalCollider.position.set(0, 0.68, 0);
+  quartersTerminalCollider.userData.interactiveTarget = 'quartersTerminal';
+  terminalGroup.add(quartersTerminalCollider);
+
+  const quartersTerminalAnchor = new THREE.Vector3(1.22, 2.25, 8.22);
+
+  // Warm cabin sconce light & cool terminal glow inside Captain's Quarters
+  const quartersWarmLight = new THREE.PointLight(0xffb46b, 2.8, 10, 1.6);
+  quartersWarmLight.position.set(-1.1, 3.2, 9.8);
+  quartersGroup.add(quartersWarmLight);
+
+  const quartersTermLight = new THREE.PointLight(0x38d9ff, 1.8, 6.5, 1.7);
+  quartersTermLight.position.set(1.2, 1.9, 8.8);
+  quartersGroup.add(quartersTermLight);
 
   // 4. Central Circular Waist-High 3D Hologram Command Table
   const tableGroup = new THREE.Group();
@@ -452,6 +608,10 @@ export function createBridgeInterior(store: GameStore): BridgeInteriorSystem {
     group,
     holotableCollider,
     holotableHighlight,
+    quartersDoorCollider,
+    quartersTerminalCollider,
+    quartersDoorAnchor,
+    quartersTerminalAnchor,
     setHolotableHighlighted(active: boolean) {
       highlightTargetOpacity = active ? 0.85 : 0.0;
     },
@@ -476,7 +636,11 @@ export function createBridgeInterior(store: GameStore): BridgeInteriorSystem {
       const isDestroying = snap.runPhase === 'destroying';
       const isLost = snap.runPhase === 'lost';
       const redAlertActive =
-        snap.shieldsCollapsed || hullRatio <= 0.35 || isDestroying;
+        snap.shieldsCollapsed ||
+        hullRatio <= 0.35 ||
+        isDestroying ||
+        snap.capitalTelegraph?.phase === 'charging' ||
+        snap.capitalTelegraph?.phase === 'firing';
 
       // Flicker & catastrophic blackout power factor
       let powerFactor = 1.0;
@@ -497,6 +661,15 @@ export function createBridgeInterior(store: GameStore): BridgeInteriorSystem {
       emitterRingMat.emissiveIntensity = 0.65 * powerFactor;
       cyanStripMat.emissiveIntensity = 0.65 * powerFactor;
       amberStripMat.emissiveIntensity = 0.72 * powerFactor;
+
+      // Captain's Quarters living ambient details
+      miniCarrierGroup.rotation.y = elapsed * 0.45;
+      miniCarrierGroup.position.y = 1.22 + Math.sin(elapsed * 1.8) * 0.02;
+      qTerminalScreenMat.emissiveIntensity =
+        (snap.hoveredTarget === 'quartersTerminal' ? 1.55 : 0.95 + Math.sin(elapsed * 2.2) * 0.12) *
+        powerFactor;
+      quartersWarmLight.intensity = 2.8 * powerFactor;
+      quartersTermLight.intensity = 1.8 * powerFactor;
 
       // Red alert flashing cockpit lights & bulkhead warning bars
       if (redAlertActive && !isLost) {

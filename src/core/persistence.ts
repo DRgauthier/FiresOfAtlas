@@ -4,6 +4,7 @@ import type {
   CarrierHardpointLoadout,
   CarrierUpgrades,
   FabricationJob,
+  FighterStatus,
   FighterUnit,
   GameStateSnapshot,
   RunStats,
@@ -16,6 +17,8 @@ export interface SerializedRunState {
   version: 1;
   savedAt: number;
   currentSectorId: string;
+  currentWaypointId?: string;
+  clearedWaypointIds?: string[];
   autoSpawnRaiders: boolean;
   turretAutoFire: boolean;
   hologramRange: number;
@@ -49,15 +52,31 @@ function isTurretWeapon(val: unknown): val is TurretWeaponType {
   return val === 'chaingun' || val === 'beam';
 }
 
+function isFighterStatus(val: unknown): val is FighterStatus {
+  return (
+    val === 'docked' ||
+    val === 'cap' ||
+    val === 'strike' ||
+    val === 'deployed' ||
+    val === 'damaged' ||
+    val === 'destroyed'
+  );
+}
+
 function finiteNumber(val: unknown, fallback: number, min = 0): number {
   return typeof val === 'number' && Number.isFinite(val) ? Math.max(min, val) : fallback;
 }
 
-export function serializeRunState(snap: GameStateSnapshot): SerializedRunState {
+export function serializeRunState(
+  snap: GameStateSnapshot,
+  clearedWaypointIds: string[] = [],
+): SerializedRunState {
   return {
     version: 1,
     savedAt: Date.now(),
     currentSectorId: snap.currentSector.id,
+    currentWaypointId: snap.currentWaypointId,
+    clearedWaypointIds: [...clearedWaypointIds],
     autoSpawnRaiders: snap.autoSpawnRaiders,
     turretAutoFire: snap.turretAutoFire,
     hologramRange: snap.hologramRange,
@@ -95,14 +114,17 @@ export function serializeRunState(snap: GameStateSnapshot): SerializedRunState {
   };
 }
 
-export function saveRunState(snap: GameStateSnapshot): void {
+export function saveRunState(
+  snap: GameStateSnapshot,
+  clearedWaypointIds: string[] = [],
+): void {
   // Never persist a destroyed/lost run — permadeath clears the save immediately
   if (snap.runPhase !== 'active' || snap.carrierHull <= 0) {
     clearRunState();
     return;
   }
   try {
-    const payload = serializeRunState(snap);
+    const payload = serializeRunState(snap, clearedWaypointIds);
     window.localStorage.setItem(SAVE_STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // Ignore quota or restricted storage environments
@@ -138,6 +160,18 @@ export function loadRunState(): SerializedRunState | null {
       fighterBayLevel: Math.min(
         CARRIER_DEFENSE_CONFIG.fighterBayMaxLevel,
         Math.floor(finiteNumber(parsed.upgrades?.fighterBayLevel, 0)),
+      ),
+      turretCalibrationLevel: Math.min(
+        CARRIER_DEFENSE_CONFIG.turretCalibrationMaxLevel,
+        Math.floor(finiteNumber(parsed.upgrades?.turretCalibrationLevel, 0)),
+      ),
+      thrusterDriveLevel: Math.min(
+        CARRIER_DEFENSE_CONFIG.thrusterDriveMaxLevel,
+        Math.floor(finiteNumber(parsed.upgrades?.thrusterDriveLevel, 0)),
+      ),
+      miningBayLevel: Math.min(
+        CARRIER_DEFENSE_CONFIG.miningBayMaxLevel,
+        Math.floor(finiteNumber(parsed.upgrades?.miningBayLevel, 0)),
       ),
     };
 
@@ -182,14 +216,8 @@ export function loadRunState(): SerializedRunState | null {
     const fighterPool: FighterUnit[] = [];
     for (let i = 0; i < computedMaxFighters; i++) {
       const saved = rawPool[i];
-      const validStatus =
-        saved &&
-        (saved.status === 'cap' ||
-          saved.status === 'deployed' ||
-          saved.status === 'damaged' ||
-          saved.status === 'destroyed')
-          ? saved.status
-          : 'cap';
+      const validStatus: FighterStatus =
+        saved && isFighterStatus(saved.status) ? saved.status : 'cap';
       fighterPool.push({
         id: saved?.id && typeof saved.id === 'string' ? saved.id : `fighter-${i + 1}`,
         callsign:
@@ -238,6 +266,7 @@ export function loadRunState(): SerializedRunState | null {
       totalOreHauled: Math.floor(finiteNumber(rawStats?.totalOreHauled, 0)),
       totalCreditsEarned: Math.floor(finiteNumber(rawStats?.totalCreditsEarned, 0)),
       enemiesNeutralized: Math.floor(finiteNumber(rawStats?.enemiesNeutralized, 0)),
+      capitalShipsDestroyed: Math.floor(finiteNumber(rawStats?.capitalShipsDestroyed, 0)),
       fightersLost: Math.floor(finiteNumber(rawStats?.fightersLost, 0)),
       timeSurvivedSeconds: finiteNumber(rawStats?.timeSurvivedSeconds, 0),
       causeOfDestruction: null,
@@ -251,10 +280,17 @@ export function loadRunState(): SerializedRunState | null {
       ),
     );
 
+    const clearedWaypointIds = Array.isArray(parsed.clearedWaypointIds)
+      ? parsed.clearedWaypointIds.filter((id): id is string => typeof id === 'string')
+      : [];
+
     return {
       version: 1,
       savedAt: finiteNumber(parsed.savedAt, Date.now()),
       currentSectorId: parsed.currentSectorId,
+      currentWaypointId:
+        typeof parsed.currentWaypointId === 'string' ? parsed.currentWaypointId : undefined,
+      clearedWaypointIds,
       autoSpawnRaiders:
         typeof parsed.autoSpawnRaiders === 'boolean' ? parsed.autoSpawnRaiders : true,
       turretAutoFire:

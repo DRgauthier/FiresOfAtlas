@@ -1,13 +1,21 @@
 import * as THREE from 'three';
 import { PALETTE, WORLD_CONFIG } from '../core/config';
 import type { GameStore } from '../core/state';
-import type { ActiveDeployment, EntityKind, TrackedEntity, Updatable } from '../core/types';
+import type {
+  ActiveDeployment,
+  EntityKind,
+  SectorWaypoint,
+  TrackedEntity,
+  Updatable,
+} from '../core/types';
+import { SECTOR_PLANE_RADIUS, WAYPOINT_TYPE_META } from '../world/sectorPlane';
 
 export interface TacticalHologramSystem extends Updatable {
   group: THREE.Group;
   rotateBy: (deltaYaw: number) => void;
   zoomByWheel: (deltaY: number) => void;
   triggerArrivalSweep: () => void;
+  getWaypointInteractables: () => THREE.Object3D[];
 }
 
 interface HoloMarker {
@@ -17,6 +25,18 @@ interface HoloMarker {
   stem: THREE.Line;
   stemPositions: Float32Array;
   footDot: THREE.Mesh;
+}
+
+interface WaypointHoloVisual {
+  id: string;
+  root: THREE.Group;
+  icon: THREE.Object3D;
+  hitMesh: THREE.Mesh;
+  ringMesh: THREE.Mesh;
+  ringMat: THREE.MeshBasicMaterial;
+  selectReticle: THREE.Mesh;
+  labelSprite: THREE.Sprite;
+  labelTexture: THREE.CanvasTexture;
 }
 
 interface DeploymentHoloVisual {
@@ -69,6 +89,58 @@ function createCarrierHoloMesh(): THREE.Group {
   addPart(new THREE.BoxGeometry(0.042, 0.036, 0.048), 0, 0.026, 0.11);
 
   return g;
+}
+
+function createCapitalHoloMesh(): THREE.Group {
+  const g = new THREE.Group();
+  const solidMat = new THREE.MeshBasicMaterial({
+    color: 0xff3028,
+    transparent: true,
+    opacity: 0.34,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const wireMat = new THREE.LineBasicMaterial({
+    color: 0xff8a65,
+    transparent: true,
+    opacity: 0.96,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const geo = new THREE.BoxGeometry(0.068, 0.032, 0.18);
+  g.add(new THREE.Mesh(geo, solidMat));
+  g.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), wireMat));
+  return g;
+}
+
+function createWaypointLabelTexture(wp: SectorWaypoint, accentHex: string): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 68;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = 'rgba(6, 16, 28, 0.82)';
+    ctx.fillRect(4, 4, canvas.width - 8, canvas.height - 8);
+    ctx.strokeStyle = accentHex;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(4, 4, canvas.width - 8, canvas.height - 8);
+
+    ctx.textAlign = 'center';
+    ctx.font = '700 18px Consolas, monospace';
+    ctx.fillStyle = '#e8fbff';
+    const meta = WAYPOINT_TYPE_META[wp.type];
+    const tag = wp.cleared && wp.type === 'station_skirmish' ? 'SECURED' : meta.shortLabel;
+    ctx.fillText(`${wp.code} // ${tag}`, canvas.width / 2, 29);
+
+    ctx.font = '600 13px Consolas, monospace';
+    ctx.fillStyle = accentHex;
+    const shortName = wp.name.length > 23 ? `${wp.name.slice(0, 22)}…` : wp.name;
+    ctx.fillText(shortName.toUpperCase(), canvas.width / 2, 52);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.minFilter = THREE.LinearFilter;
+  return tex;
 }
 
 export function createTacticalHologram(store: GameStore): TacticalHologramSystem {
@@ -189,7 +261,6 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
   scanRing.position.y = 0.004;
   gridGroup.add(scanRing);
 
-  // Dedicated high-intensity arrival sweep ring
   const arrivalRingMat = new THREE.MeshBasicMaterial({
     color: 0x8ef7ff,
     transparent: true,
@@ -203,6 +274,209 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
   arrivalRing.position.y = 0.012;
   arrivalRing.visible = false;
   gridGroup.add(arrivalRing);
+
+  // 2b. Phase 5: Interactive 2D Sector Plane Waypoint Layer
+  const sectorPlaneGroup = new THREE.Group();
+  sectorPlaneGroup.name = 'HoloSectorPlane';
+  projectionGroup.add(sectorPlaneGroup);
+
+  const planeCarrierIcon = createCarrierHoloMesh();
+  planeCarrierIcon.scale.setScalar(0.66);
+  sectorPlaneGroup.add(planeCarrierIcon);
+
+  // Course vector line connecting carrier to selected/destination waypoint on 2D plane
+  const coursePositions = new Float32Array(6);
+  const courseGeo = new THREE.BufferGeometry();
+  courseGeo.setAttribute('position', new THREE.BufferAttribute(coursePositions, 3));
+  const courseMat = new THREE.LineBasicMaterial({
+    color: 0x5ae8ff,
+    transparent: true,
+    opacity: 0.72,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const courseLine = new THREE.Line(courseGeo, courseMat);
+  courseLine.visible = false;
+  sectorPlaneGroup.add(courseLine);
+
+  const waypointVisuals = new Map<string, WaypointHoloVisual>();
+  let lastWaypointSig = '';
+
+  const disposeWaypointVisual = (vis: WaypointHoloVisual): void => {
+    sectorPlaneGroup.remove(vis.root);
+    vis.root.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+        if (Array.isArray(child.material)) {
+          for (const m of child.material) m.dispose();
+        } else {
+          child.material.dispose();
+        }
+      }
+    });
+    vis.labelTexture.dispose();
+    vis.labelSprite.material.dispose();
+  };
+
+  const buildWaypointIcon = (wp: SectorWaypoint, colorNum: number): THREE.Object3D => {
+    const g = new THREE.Group();
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorNum,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const wireMat = new THREE.MeshBasicMaterial({
+      color: colorNum,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+
+    if (wp.hasFriendlyStation) {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.038, 0.006, 5, 16), mat);
+      ring.rotation.x = Math.PI / 2;
+      g.add(ring);
+      const spire = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.012, 0.075, 6), mat);
+      g.add(spire);
+    } else if (wp.type === 'station_skirmish' && !wp.cleared) {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.044, 0.007, 5, 6), mat);
+      ring.rotation.x = Math.PI / 2;
+      g.add(ring);
+      const threat = new THREE.Mesh(new THREE.OctahedronGeometry(0.032, 0), wireMat);
+      threat.position.y = 0.03;
+      g.add(threat);
+    } else if (wp.type === 'asteroid_cluster') {
+      for (const [ox, oy, oz, s] of [
+        [0, 0.02, 0, 0.026],
+        [0.024, 0.012, 0.014, 0.018],
+        [-0.022, 0.016, -0.016, 0.02],
+      ]) {
+        const rock = new THREE.Mesh(new THREE.IcosahedronGeometry(s, 0), wireMat);
+        rock.position.set(ox, oy, oz);
+        g.add(rock);
+      }
+    } else if (wp.type === 'salvage_field') {
+      const hulk = new THREE.Mesh(new THREE.OctahedronGeometry(0.03, 0), wireMat);
+      hulk.scale.set(1.2, 0.7, 1.5);
+      hulk.position.y = 0.02;
+      g.add(hulk);
+    } else {
+      const diamond = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.068, 4), mat);
+      diamond.position.y = 0.034;
+      g.add(diamond);
+    }
+
+    return g;
+  };
+
+  const syncSectorWaypoints = (waypoints: SectorWaypoint[]): void => {
+    const sig = waypoints.map((w) => `${w.id}:${w.cleared ? 1 : 0}`).join('|');
+    if (sig === lastWaypointSig) return;
+    lastWaypointSig = sig;
+
+    for (const vis of waypointVisuals.values()) {
+      disposeWaypointVisual(vis);
+    }
+    waypointVisuals.clear();
+
+    const planeScale = (R * 0.86) / SECTOR_PLANE_RADIUS;
+
+    for (const wp of waypoints) {
+      const meta = WAYPOINT_TYPE_META[wp.type];
+      const accentNum =
+        wp.cleared && wp.type === 'station_skirmish' ? 0x38ff9c : meta.accentNum;
+      const accentHex =
+        wp.cleared && wp.type === 'station_skirmish' ? '#38ff9c' : meta.accentHex;
+
+      const root = new THREE.Group();
+      root.position.set(wp.x * planeScale, 0.016, wp.z * planeScale);
+
+      const icon = buildWaypointIcon(wp, accentNum);
+      root.add(icon);
+
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: accentNum,
+        transparent: true,
+        opacity: 0.65,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const ringMesh = new THREE.Mesh(new THREE.RingGeometry(0.048, 0.06, 20), ringMat);
+      ringMesh.rotation.x = -Math.PI / 2;
+      root.add(ringMesh);
+
+      const selectReticle = new THREE.Mesh(
+        new THREE.RingGeometry(0.072, 0.088, 6),
+        new THREE.MeshBasicMaterial({
+          color: 0xffffff,
+          transparent: true,
+          opacity: 0.9,
+          side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        }),
+      );
+      selectReticle.rotation.x = -Math.PI / 2;
+      selectReticle.visible = false;
+      root.add(selectReticle);
+
+      // Generous invisible raycast collider for direct mouse hover/click on the 3D holotable!
+      const hitMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.095, 8, 8),
+        new THREE.MeshBasicMaterial({ visible: false }),
+      );
+      hitMesh.position.y = 0.035;
+      hitMesh.userData.waypointId = wp.id;
+      hitMesh.userData.interactiveTarget = 'holotable';
+      root.add(hitMesh);
+
+      const labelTexture = createWaypointLabelTexture(wp, accentHex);
+      const labelSprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: labelTexture,
+          transparent: true,
+          opacity: 0.92,
+          depthWrite: false,
+        }),
+      );
+      labelSprite.scale.set(0.32, 0.085, 1);
+      labelSprite.position.set(0, 0.135, 0);
+      root.add(labelSprite);
+
+      sectorPlaneGroup.add(root);
+      waypointVisuals.set(wp.id, {
+        id: wp.id,
+        root,
+        icon,
+        hitMesh,
+        ringMesh,
+        ringMat,
+        selectReticle,
+        labelSprite,
+        labelTexture,
+      });
+    }
+  };
+
+  // 2c. Phase 5: Capital Main Gun Lock-On Warning Beam Indicator on the 3D Holotable
+  const mainGunWarnPositions = new Float32Array(6);
+  const mainGunWarnGeo = new THREE.BufferGeometry();
+  mainGunWarnGeo.setAttribute('position', new THREE.BufferAttribute(mainGunWarnPositions, 3));
+  const mainGunWarnMat = new THREE.LineBasicMaterial({
+    color: 0xff2b1f,
+    transparent: true,
+    opacity: 0.95,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const mainGunWarnLine = new THREE.Line(mainGunWarnGeo, mainGunWarnMat);
+  mainGunWarnLine.visible = false;
+  projectionGroup.add(mainGunWarnLine);
 
   // 3. Rotating 3D Warp Transit Vector Graphic + Live Procedural CanvasTexture HUD Plate
   const warpOverlayGroup = new THREE.Group();
@@ -254,7 +528,6 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
   warpRingInner.position.y = 0.14;
   warpVectorGroup.add(warpRingInner);
 
-  // Procedural vertical warp-tunnel chevron stream rings
   const chevronCones: THREE.Mesh[] = [];
   const chevronMat = new THREE.MeshBasicMaterial({
     color: 0x62f2ff,
@@ -272,7 +545,6 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     chevronCones.push(c);
   }
 
-  // Procedural CanvasTexture holographic status + ETA bar floating above the table
   const hudCanvas = document.createElement('canvas');
   hudCanvas.width = 512;
   hudCanvas.height = 176;
@@ -290,7 +562,6 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
   });
   const hudPlane = new THREE.Mesh(new THREE.PlaneGeometry(1.18, 0.41), hudPlaneMat);
   hudPlane.position.set(0, 0.44, 0.06);
-  // Tilt slightly toward the elevated commander dais
   hudPlane.rotation.x = -0.22;
   warpOverlayGroup.add(hudPlane);
 
@@ -312,32 +583,27 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     const h = hudCanvas.height;
     hudCtx.clearRect(0, 0, w, h);
 
-    // Subtle holographic frame
     hudCtx.fillStyle = 'rgba(6, 24, 40, 0.52)';
     hudCtx.fillRect(10, 10, w - 20, h - 20);
     hudCtx.strokeStyle = accentHex;
     hudCtx.lineWidth = 2.5;
     hudCtx.strokeRect(10, 10, w - 20, h - 20);
 
-    // Corner ticks
     hudCtx.fillStyle = accentHex;
     hudCtx.fillRect(10, 10, 26, 5);
     hudCtx.fillRect(w - 36, 10, 26, 5);
     hudCtx.fillRect(10, h - 15, 26, 5);
     hudCtx.fillRect(w - 36, h - 15, 26, 5);
 
-    // Main header text
     hudCtx.textAlign = 'center';
     hudCtx.font = '700 24px Consolas, monospace';
     hudCtx.fillStyle = '#dff8ff';
     hudCtx.fillText(title, w / 2, 52);
 
-    // Destination / sub-label
     hudCtx.font = '600 17px Consolas, monospace';
     hudCtx.fillStyle = accentHex;
     hudCtx.fillText(subtitle, w / 2, 82);
 
-    // Progress bar container
     const barX = 44;
     const barY = 104;
     const barW = w - 88;
@@ -350,7 +616,6 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     hudCtx.fillStyle = accentHex;
     hudCtx.fillRect(barX + 3, barY + 3, fillW, barH - 6);
 
-    // ETA readout below bar
     hudCtx.font = '700 16px Consolas, monospace';
     hudCtx.fillStyle = '#c2f0ff';
     hudCtx.fillText(etaText, w / 2, 152);
@@ -358,7 +623,7 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     hudTexture.needsUpdate = true;
   };
 
-  // 3b. Milestone 4: Holotable Rim Engineering Status Readout (facing Commander's Chair)
+  // 3b. Holotable Rim Engineering Status Readout
   const rimCanvas = document.createElement('canvas');
   rimCanvas.width = 512;
   rimCanvas.height = 124;
@@ -411,26 +676,20 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
 
     rimCtx.textAlign = 'right';
     rimCtx.fillStyle = alertCritical ? '#ff6a5c' : '#62f2ff';
-    rimCtx.fillText(`WING ${capCount}/${maxFighters} CAP`, w - 20, 28);
+    rimCtx.fillText(`WING ${capCount}/${maxFighters} ACTIVE`, w - 20, 28);
 
-    // Shield bar
     const barW = 216;
     const barH = 14;
     rimCtx.textAlign = 'left';
     rimCtx.font = '700 14px Consolas, monospace';
     rimCtx.fillStyle = shieldPct <= 0 ? '#ff4b3e' : '#4ae6ff';
-    rimCtx.fillText(
-      `SHIELD ${shieldPct}%${regenerating ? ' +REGEN' : ''}`,
-      20,
-      54,
-    );
+    rimCtx.fillText(`SHIELD ${shieldPct}%${regenerating ? ' +REGEN' : ''}`, 20, 54);
     rimCtx.strokeStyle = 'rgba(74, 230, 255, 0.6)';
     rimCtx.lineWidth = 1.5;
     rimCtx.strokeRect(20, 62, barW, barH);
     rimCtx.fillStyle = shieldPct <= 0 ? '#ff4b3e' : '#38d9ff';
     rimCtx.fillRect(22, 64, Math.max(0, (barW - 4) * (shieldPct / 100)), barH - 4);
 
-    // Hull bar
     const hullColor = hullPct <= 25 ? '#ff4b3e' : hullPct <= 60 ? '#ffaa3b' : '#38ff9c';
     rimCtx.fillStyle = hullColor;
     rimCtx.fillText(`HULL ${hullPct}%`, 276, 54);
@@ -439,7 +698,6 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     rimCtx.fillStyle = hullColor;
     rimCtx.fillRect(278, 64, Math.max(0, (barW - 4) * (hullPct / 100)), barH - 4);
 
-    // Bottom alert ticker
     rimCtx.textAlign = 'center';
     rimCtx.font = '700 15px Consolas, monospace';
     rimCtx.fillStyle = alertCritical ? '#ff5c4d' : '#a8e8ff';
@@ -448,7 +706,7 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     rimTexture.needsUpdate = true;
   };
 
-  // 4. Shared marker geometries & materials for live world entities
+  // 4. Shared marker geometries & materials for live local radar entities
   const fighterGeo = new THREE.ConeGeometry(0.022, 0.068, 4);
   fighterGeo.rotateX(Math.PI / 2);
 
@@ -458,6 +716,9 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
   const freighterGeo = new THREE.BoxGeometry(0.036, 0.022, 0.086);
   const derelictGeo = new THREE.OctahedronGeometry(0.044, 0);
   const asteroidGeo = new THREE.IcosahedronGeometry(0.036, 0);
+  const droneGeo = new THREE.OctahedronGeometry(0.018, 0);
+  const stationHoloGeo = new THREE.TorusGeometry(0.062, 0.011, 6, 18);
+  stationHoloGeo.rotateX(Math.PI / 2);
   const footDotGeo = new THREE.RingGeometry(0.006, 0.015, 10);
   footDotGeo.rotateX(-Math.PI / 2);
 
@@ -465,6 +726,20 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     color: PALETTE.friendlyCyan,
     transparent: true,
     opacity: 0.92,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const droneMat = new THREE.MeshBasicMaterial({
+    color: 0xffc84a,
+    transparent: true,
+    opacity: 0.92,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const stationHoloMat = new THREE.MeshBasicMaterial({
+    color: 0x38ff9c,
+    transparent: true,
+    opacity: 0.88,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
@@ -512,6 +787,9 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
+
+  const localMarkersGroup = new THREE.Group();
+  projectionGroup.add(localMarkersGroup);
 
   const markers = new Map<string, HoloMarker>();
   const deploymentVisuals = new Map<string, DeploymentHoloVisual>();
@@ -659,9 +937,18 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     if (entity.kind === 'carrier') {
       icon = createCarrierHoloMesh();
       stemColor = PALETTE.friendlyCyan;
+    } else if (entity.kind === 'capital') {
+      icon = createCapitalHoloMesh();
+      stemColor = 0xff3b2f;
     } else if (entity.kind === 'fighter') {
       icon = new THREE.Mesh(fighterGeo, fighterMat);
       stemColor = PALETTE.friendlyBlue;
+    } else if (entity.kind === 'miningDrone') {
+      icon = new THREE.Mesh(droneGeo, droneMat);
+      stemColor = 0xffc84a;
+    } else if (entity.kind === 'alliedStation') {
+      icon = new THREE.Mesh(stationHoloGeo, stationHoloMat);
+      stemColor = 0x38ff9c;
     } else if (entity.kind === 'freighter') {
       const fGroup = new THREE.Group();
       fGroup.add(new THREE.Mesh(freighterGeo, freighterMat));
@@ -719,7 +1006,7 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
     }
 
     root.add(stem, footDot);
-    projectionGroup.add(root);
+    localMarkersGroup.add(root);
 
     return { kind: entity.kind, root, icon, stem, stemPositions, footDot };
   };
@@ -744,11 +1031,21 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
       arrivalSweepProgress = 0;
       arrivalRing.visible = true;
     },
+    getWaypointInteractables(): THREE.Object3D[] {
+      const snap = store.getSnapshot();
+      if (snap.holoViewMode !== 'sector' || snap.travelState === 'warping') {
+        return [];
+      }
+      const list: THREE.Object3D[] = [];
+      for (const vis of waypointVisuals.values()) {
+        list.push(vis.hitMesh);
+      }
+      return list;
+    },
     update(dt: number, elapsed: number) {
       const snap = store.getSnapshot();
       const travelState = snap.travelState;
 
-      // Flicker and black out the holographic projector during catastrophic failure
       if (snap.runPhase === 'lost') {
         group.visible = false;
         return;
@@ -786,7 +1083,6 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
           ? 0.92 * (0.45 + Math.random() * 0.55)
           : 0.92;
 
-      // Smooth independent hologram rotation & zoom
       currentYaw += (targetYaw - currentYaw) * Math.min(1, dt * 12);
       projectionGroup.rotation.y = currentYaw;
 
@@ -794,13 +1090,11 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
       smoothedRange += (desiredRange - smoothedRange) * Math.min(1, dt * 10);
       const scale = R / smoothedRange;
 
-      // Animate expanding tactical radar sweep ring
       const sweepSpeed = travelState === 'warping' ? 1.4 : 0.38;
       const sweepT = (elapsed * sweepSpeed) % 1;
       scanRing.scale.setScalar(0.5 + sweepT * (R / 0.028));
       scanRingMat.opacity = (1 - sweepT) * (travelState === 'warping' ? 0.55 : 0.36);
 
-      // Animate dedicated arrival sensor sweep wave
       if (arrivalSweepProgress >= 0) {
         arrivalSweepProgress += dt * 1.15;
         if (arrivalSweepProgress >= 1) {
@@ -814,7 +1108,6 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
         }
       }
 
-      // Warp Transit / Spool-Up 3D Graphic Overlay
       const showWarpOverlay = travelState === 'spooling' || travelState === 'warping';
       warpOverlayGroup.visible = showWarpOverlay;
 
@@ -828,9 +1121,7 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
           const cone = chevronCones[i];
           const flowSpeed = travelState === 'warping' ? 1.65 : 0.55;
           cone.position.z += dt * flowSpeed;
-          if (cone.position.z > 0.55) {
-            cone.position.z = -0.55;
-          }
+          if (cone.position.z > 0.55) cone.position.z = -0.55;
           cone.rotation.y = elapsed * (i % 2 === 0 ? 1.4 : -1.4);
         }
 
@@ -854,9 +1145,68 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
         }
       }
 
-      // Sync markers with live world entities from GameStore
+      // Sync Sector Plane Waypoint Layer (visible when holoViewMode === 'sector' and not warping)
+      syncSectorWaypoints(snap.sectorWaypoints);
+      const showSectorPlane = snap.holoViewMode === 'sector' && travelState !== 'warping';
+      sectorPlaneGroup.visible = showSectorPlane;
+      localMarkersGroup.visible = !showSectorPlane && travelState !== 'warping';
+
+      const planeScale = (R * 0.86) / SECTOR_PLANE_RADIUS;
+      if (showSectorPlane) {
+        const cx = snap.carrierPlanePos.x * planeScale;
+        const cz = snap.carrierPlanePos.z * planeScale;
+        planeCarrierIcon.position.set(cx, 0.036, cz);
+
+        // Aim carrier icon toward transit target if maneuvering
+        if (snap.sublightTransit) {
+          const tx = snap.sublightTransit.toX * planeScale;
+          const tz = snap.sublightTransit.toZ * planeScale;
+          planeCarrierIcon.rotation.y = Math.atan2(tx - cx, tz - cz) + Math.PI;
+        }
+
+        // Draw course vector to hovered/selected/destination waypoint
+        const destId =
+          snap.sublightTransit?.toWaypointId ??
+          snap.hoveredWaypointId ??
+          snap.selectedWaypointId;
+        const destWp = destId ? snap.sectorWaypoints.find((w) => w.id === destId) : undefined;
+        if (destWp && destWp.id !== snap.currentWaypointId) {
+          courseLine.visible = true;
+          coursePositions[0] = cx;
+          coursePositions[1] = 0.025;
+          coursePositions[2] = cz;
+          coursePositions[3] = destWp.x * planeScale;
+          coursePositions[4] = 0.025;
+          coursePositions[5] = destWp.z * planeScale;
+          courseGeo.attributes.position.needsUpdate = true;
+          courseMat.color.setHex(snap.sublightTransit ? 0x38ff9c : 0x5ae8ff);
+          courseMat.opacity = 0.55 + 0.35 * Math.sin(elapsed * 5.5);
+        } else {
+          courseLine.visible = false;
+        }
+
+        for (const [id, vis] of waypointVisuals.entries()) {
+          const isCurrent = id === snap.currentWaypointId;
+          const isSelected = id === snap.selectedWaypointId;
+          const isHovered = id === snap.hoveredWaypointId;
+
+          vis.icon.rotation.y = elapsed * 0.9;
+          const pulse = 1 + Math.sin(elapsed * (isSelected || isHovered ? 6 : 2.8)) * 0.14;
+          vis.ringMesh.scale.setScalar(isCurrent ? 1.25 * pulse : isHovered ? 1.32 : pulse);
+          vis.ringMat.opacity = isCurrent || isSelected || isHovered ? 0.95 : 0.52;
+          vis.selectReticle.visible = isSelected || isHovered;
+          vis.selectReticle.rotation.z = elapsed * 1.4;
+          vis.labelSprite.material.opacity =
+            isSelected || isHovered || isCurrent || snap.cameraPreset === 'holotable'
+              ? 0.96
+              : 0.68;
+        }
+      }
+
+      // Sync Live Local Radar Markers & Capital Main Gun Warning Sightline
       const seenIds = new Set<string>();
       const center = WORLD_CONFIG.carrierCenter;
+      let capitalHoloPos: THREE.Vector3 | null = null;
 
       for (const entity of store.getEntities()) {
         if (!entity.active) continue;
@@ -876,7 +1226,6 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
           continue;
         }
 
-        // During warp tunnel transit, hide non-carrier blips so the warp vector display stays clean
         if (travelState === 'warping') {
           marker.root.visible = false;
           continue;
@@ -897,7 +1246,11 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
         marker.icon.position.set(hx, hy, hz);
         marker.icon.quaternion.copy(entity.quaternion);
 
-        if (entity.kind === 'raider') {
+        if (entity.kind === 'capital') {
+          capitalHoloPos = new THREE.Vector3(hx, hy, hz);
+          const pulse = 1.15 + Math.sin(elapsed * 9.0) * 0.18;
+          marker.icon.scale.setScalar(pulse);
+        } else if (entity.kind === 'raider') {
           const pulse = 1.0 + Math.sin(elapsed * 8.0 + hx * 10) * 0.16;
           marker.icon.scale.setScalar(pulse);
         }
@@ -913,10 +1266,41 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
         marker.footDot.position.set(hx, 0.002, hz);
       }
 
-      // Remove markers for destroyed / unregistered entities
+      // Capital Main Gun Laser Lock-On Warning Indicator on the 3D Holotable
+      const capTel = snap.capitalTelegraph;
+      if (
+        capTel &&
+        (capTel.phase === 'charging' || capTel.phase === 'firing') &&
+        travelState !== 'warping'
+      ) {
+        mainGunWarnLine.visible = true;
+        if (showSectorPlane) {
+          const cx = snap.carrierPlanePos.x * planeScale;
+          const cz = snap.carrierPlanePos.z * planeScale;
+          mainGunWarnPositions[0] = cx;
+          mainGunWarnPositions[1] = 0.04;
+          mainGunWarnPositions[2] = cz;
+          mainGunWarnPositions[3] = cx + 0.18;
+          mainGunWarnPositions[4] = 0.24;
+          mainGunWarnPositions[5] = cz - 0.28;
+        } else if (capitalHoloPos) {
+          mainGunWarnPositions[0] = 0;
+          mainGunWarnPositions[1] = 0.02;
+          mainGunWarnPositions[2] = 0;
+          mainGunWarnPositions[3] = capitalHoloPos.x;
+          mainGunWarnPositions[4] = capitalHoloPos.y;
+          mainGunWarnPositions[5] = capitalHoloPos.z;
+        }
+        mainGunWarnGeo.attributes.position.needsUpdate = true;
+        mainGunWarnMat.opacity =
+          capTel.phase === 'firing' ? 1.0 : 0.45 + 0.55 * Math.sin(elapsed * 22);
+      } else {
+        mainGunWarnLine.visible = false;
+      }
+
       for (const [id, marker] of markers.entries()) {
         if (!seenIds.has(id)) {
-          projectionGroup.remove(marker.root);
+          localMarkersGroup.remove(marker.root);
           marker.stem.geometry.dispose();
           (marker.stem.material as THREE.Material).dispose();
           (marker.footDot.material as THREE.Material).dispose();
@@ -960,7 +1344,6 @@ export function createTacticalHologram(store: GameStore): TacticalHologramSystem
         vis.rimRingMat.opacity = 0.45 + pulse * 0.48;
         vis.rimRing.scale.setScalar(0.92 + pulse * 0.28);
 
-        // Animated ping traveling outbound (or inbound during recall) along vector
         const travelPhase = (elapsed * (isRecalling ? 0.85 : 0.45) + i * 0.33) % 1;
         const t = isRecalling ? 1 - travelPhase : travelPhase;
         const px = Math.cos(vis.angle) * R * (0.14 + t * 0.86);

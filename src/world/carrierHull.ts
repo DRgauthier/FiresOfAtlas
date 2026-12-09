@@ -1,7 +1,12 @@
 import * as THREE from 'three';
 import { CARRIER_TURRET_MOUNTS, PALETTE, WORLD_CONFIG } from '../core/config';
 import type { GameStore } from '../core/state';
-import type { CarrierHardpointLoadout, HardpointSlotId, Updatable } from '../core/types';
+import type {
+  CarrierHardpointLoadout,
+  CarrierUpgrades,
+  HardpointSlotId,
+  Updatable,
+} from '../core/types';
 
 export interface CarrierHullSystem extends Updatable {
   group: THREE.Group;
@@ -10,6 +15,8 @@ export interface CarrierHullSystem extends Updatable {
   triggerShieldCollapse: () => void;
   updateHardpointCollars: (loadout: CarrierHardpointLoadout) => void;
   setWarpCharge: (level: number, arrivalFlash?: number) => void;
+  pulseBayDoors: (durationSec?: number) => void;
+  setTurretExtension: (progress: number) => void;
   resetVisuals: () => void;
 }
 
@@ -20,6 +27,12 @@ interface ImpactFlash {
   startScale: number;
   expandScale: number;
   peakOpacity: number;
+}
+
+interface TurretCasemateHatch {
+  leftDoor: THREE.Mesh;
+  rightDoor: THREE.Mesh;
+  baseX: number;
 }
 
 export function createCarrierHull(store: GameStore): CarrierHullSystem {
@@ -42,6 +55,12 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
     color: PALETTE.carrierArmorLight,
     roughness: 0.55,
     metalness: 0.65,
+    flatShading: true,
+  });
+  const armorReinforced = new THREE.MeshStandardMaterial({
+    color: 0x62748e,
+    roughness: 0.44,
+    metalness: 0.78,
     flatShading: true,
   });
   const deckDark = new THREE.MeshStandardMaterial({
@@ -72,24 +91,31 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
     flatShading: true,
   });
 
-  // 1. Main central flight deck spine (stretches forward from beneath bridge to prow)
+  // 1. Main central flight deck spine
   const mainDeck = new THREE.Mesh(new THREE.BoxGeometry(15.5, 4.2, 134), deckDark);
   mainDeck.position.set(0, -8.5, -80);
   group.add(mainDeck);
 
-  // Lower keel spine under the deck for substantial silhouette
   const keel = new THREE.Mesh(new THREE.BoxGeometry(22, 9.0, 128), armorDark);
   keel.position.set(0, -14.5, -78);
   group.add(keel);
 
-  // 2. Port & Starboard armored sloped wing sponsons (tapering forward in 3 modular sections)
+  // 2. Port & Starboard armored sloped wing sponsons
   const sections = [
     { z: -46, length: 34, offsetX: 15.2, width: 12.5, height: 5.2, topY: -5.4 },
     { z: -82, length: 38, offsetX: 13.4, width: 11.2, height: 4.8, topY: -5.4 },
     { z: -119, length: 36, offsetX: 11.0, width: 9.2, height: 4.4, topY: -5.6 },
   ];
 
-  for (const sec of sections) {
+  // Visual upgrade armor plates shown progressively per hullPlatingLevel (tiers 1..3)
+  const armorTierGroups: THREE.Group[] = [new THREE.Group(), new THREE.Group(), new THREE.Group()];
+  for (const ag of armorTierGroups) {
+    ag.visible = false;
+    group.add(ag);
+  }
+
+  for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+    const sec = sections[sIdx];
     for (const side of [-1, 1] as const) {
       const sponson = new THREE.Mesh(
         new THREE.BoxGeometry(sec.width, sec.height, sec.length),
@@ -98,7 +124,6 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
       sponson.position.set(side * sec.offsetX, sec.topY - sec.height * 0.5, sec.z);
       group.add(sponson);
 
-      // Sloped outer chamfer plate for low-poly angular sci-fi armor silhouette
       const bevel = new THREE.Mesh(
         new THREE.CylinderGeometry(sec.width * 0.42, sec.width * 0.58, sec.length, 4),
         armorDark,
@@ -113,7 +138,6 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
       );
       group.add(bevel);
 
-      // Raised inner catwalk lip along the flight deck trench
       const parapet = new THREE.Mesh(
         new THREE.BoxGeometry(1.6, 1.2, sec.length - 1.5),
         armorLight,
@@ -125,7 +149,6 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
       );
       group.add(parapet);
 
-      // Glowing amber hull identification accent stripes
       const accent = new THREE.Mesh(
         new THREE.BoxGeometry(0.45, 0.22, sec.length * 0.55),
         amberGlow,
@@ -136,10 +159,31 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
         sec.z,
       );
       group.add(accent);
+
+      // Upgradeable Reactive Hull Plating bolt-on armor rib for tier (sIdx + 1)
+      const reactivePlate = new THREE.Mesh(
+        new THREE.BoxGeometry(2.1, 1.35, sec.length * 0.72),
+        armorReinforced,
+      );
+      reactivePlate.position.set(
+        side * (sec.offsetX + sec.width * 0.42),
+        sec.topY + 0.48,
+        sec.z,
+      );
+      reactivePlate.rotation.z = side * -0.18;
+      armorTierGroups[sIdx].add(reactivePlate);
     }
   }
 
-  // 3. Twin forward prow mandibles (iconic capital carrier split bow)
+  const syncUpgradeVisuals = (upgrades: CarrierUpgrades): void => {
+    for (let i = 0; i < armorTierGroups.length; i++) {
+      armorTierGroups[i].visible = upgrades.hullPlatingLevel > i;
+    }
+  };
+  syncUpgradeVisuals(store.getSnapshot().upgrades);
+  store.onUpgradesChanged(syncUpgradeVisuals);
+
+  // 3. Twin forward prow mandibles
   for (const side of [-1, 1] as const) {
     const prong = new THREE.Mesh(new THREE.BoxGeometry(6.8, 3.8, 28), armorLight);
     prong.position.set(side * 9.2, -7.2, -148);
@@ -152,12 +196,10 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
     tip.position.set(side * 8.0, -7.2, -168);
     group.add(tip);
 
-    // Prow forward floodlight / beacon strip
     const tipGlow = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.5, 10), cyanGlow);
     tipGlow.position.set(side * 6.2, -5.8, -150);
     group.add(tipGlow);
 
-    // Forward warp field engine conduits along inner mandible & sponson flanks (flare brightly on warp spool!)
     const warpCoil = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.65, 24), warpConduitMat);
     warpCoil.position.set(side * 10.8, -4.95, -145);
     warpCoil.rotation.y = side * 0.08;
@@ -187,7 +229,6 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
     });
     runwayStrips.push(mat);
 
-    // Center runway bar + flanking edge markers
     const centerBar = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.16, 1.2), mat);
     centerBar.position.set(0, -6.32, z);
     group.add(centerBar);
@@ -199,19 +240,43 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
     }
   }
 
-  // 5. Recessed Hangar Bay opening under the bridge tower (warm amber glow)
+  // 5. Recessed Hangar Bay + Animated Armored Sliding Blast Doors (Phase 5 Choreography)
   const hangarArch = new THREE.Mesh(new THREE.BoxGeometry(16, 5.5, 6), armorDark);
   hangarArch.position.set(0, -3.8, -22);
   group.add(hangarArch);
 
   const hangarInteriorGlow = new THREE.Mesh(
-    new THREE.BoxGeometry(11.5, 3.2, 1.2),
+    new THREE.BoxGeometry(11.5, 3.2, 1.0),
     amberGlow,
   );
-  hangarInteriorGlow.position.set(0, -5.0, -25.1);
+  hangarInteriorGlow.position.set(0, -5.0, -24.8);
   group.add(hangarInteriorGlow);
 
-  // 6. Bridge Tower Exterior Shoulder Armor & Slanted Comms Arrays (framing lower window corners)
+  // Twin sliding armored bay doors positioned in front of the hangar glow
+  const bayDoorLeft = new THREE.Mesh(new THREE.BoxGeometry(5.85, 3.35, 0.65), armorLight);
+  bayDoorLeft.position.set(-2.95, -5.0, -25.45);
+  group.add(bayDoorLeft);
+
+  const bayDoorRight = new THREE.Mesh(new THREE.BoxGeometry(5.85, 3.35, 0.65), armorLight);
+  bayDoorRight.position.set(2.95, -5.0, -25.45);
+  group.add(bayDoorRight);
+
+  // Warning light strip along hangar door edge
+  const bayDoorBeaconMat = new THREE.MeshStandardMaterial({
+    color: 0xffa838,
+    emissive: 0xff8c28,
+    emissiveIntensity: 1.2,
+    roughness: 0.25,
+    flatShading: true,
+  });
+  const bayBeaconBar = new THREE.Mesh(new THREE.BoxGeometry(12.2, 0.28, 0.4), bayDoorBeaconMat);
+  bayBeaconBar.position.set(0, -3.22, -25.3);
+  group.add(bayBeaconBar);
+
+  let bayDoorOpenTimer = 0;
+  let bayDoorOpenAmount = 0; // 0 = closed, 1 = wide open
+
+  // 6. Bridge Tower Exterior Shoulder Armor & Slanted Comms Arrays
   for (const side of [-1, 1] as const) {
     const cheek = new THREE.Mesh(new THREE.BoxGeometry(4.2, 3.8, 16), armorDark);
     cheek.position.set(side * 14.4, -3.9, -18);
@@ -219,7 +284,6 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
     cheek.rotation.z = side * -0.18;
     group.add(cheek);
 
-    // Swept low-poly communications fin along outer hull edge
     const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.34, 6.2, 5), armorLight);
     mast.position.set(side * 19.6, -2.2, -40);
     mast.rotation.x = -0.28;
@@ -227,28 +291,51 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
     group.add(mast);
   }
 
-  // 7. Armored Turret Barbettes (pedestals for the 6 visible hull turrets)
+  // 7. Armored Turret Casemates & Sliding Blast Hatches (Phase 5 Cinematic Extension)
   const collarBySlot: Record<HardpointSlotId, THREE.Mesh[]> = {
     aft: [],
     mid: [],
     fore: [],
   };
+  const casemateHatches: TurretCasemateHatch[] = [];
   const initialLoadout = store.getSnapshot().hardpoints;
+
   for (const mount of CARRIER_TURRET_MOUNTS) {
     const barbette = new THREE.Mesh(
-      new THREE.CylinderGeometry(2.2, 2.9, 1.4, 8),
+      new THREE.CylinderGeometry(2.35, 3.05, 1.5, 8),
       armorLight,
     );
-    barbette.position.set(mount.position.x, mount.position.y - 0.7, mount.position.z);
+    barbette.position.set(mount.position.x, mount.position.y - 0.72, mount.position.z);
     group.add(barbette);
+
+    const wellDark = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.98, 1.98, 0.25, 8),
+      deckDark,
+    );
+    wellDark.position.set(mount.position.x, mount.position.y - 0.06, mount.position.z);
+    group.add(wellDark);
 
     const activeType = initialLoadout[mount.slot] ?? mount.weaponType;
     const ringMat = activeType === 'beam' ? cyanGlow : amberGlow;
-    const collar = new THREE.Mesh(new THREE.CylinderGeometry(2.35, 2.35, 0.18, 8), ringMat);
+    const collar = new THREE.Mesh(new THREE.CylinderGeometry(2.42, 2.42, 0.18, 8), ringMat);
     collar.position.set(mount.position.x, mount.position.y - 0.12, mount.position.z);
     group.add(collar);
     collarBySlot[mount.slot].push(collar);
+
+    // Armored casemate hatch leaves (close over recessed well when turret is stowed)
+    const leftDoor = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.26, 3.6), armorDark);
+    leftDoor.position.set(mount.position.x - 1.0, mount.position.y + 0.08, mount.position.z);
+    group.add(leftDoor);
+
+    const rightDoor = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.26, 3.6), armorDark);
+    rightDoor.position.set(mount.position.x + 1.0, mount.position.y + 0.08, mount.position.z);
+    group.add(rightDoor);
+
+    casemateHatches.push({ leftDoor, rightDoor, baseX: mount.position.x });
   }
+
+  let turretExtTarget = 0;
+  let turretExtCurrent = 0;
 
   const updateHardpointCollars = (loadout: CarrierHardpointLoadout): void => {
     for (const slot of ['aft', 'mid', 'fore'] as const) {
@@ -260,7 +347,7 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
   };
   store.onLoadoutChanged(updateHardpointCollars);
 
-  // 8. Port (red) and Starboard (green/cyan) navigation strobes at the bow
+  // 8. Port & Starboard Bow Navigation Beacons
   const portBeaconMat = new THREE.MeshBasicMaterial({ color: 0xff3b2f });
   const stbdBeaconMat = new THREE.MeshBasicMaterial({ color: 0x38ff8c });
   const portBeacon = new THREE.Mesh(new THREE.OctahedronGeometry(0.65, 0), portBeaconMat);
@@ -271,7 +358,22 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
   stbdBeacon.position.set(12.6, -5.0, -158);
   group.add(stbdBeacon);
 
-  // Subtle exterior illumination casting glow along the forward flight deck
+  // 9. Phase 5: Aegis Combat Grace Buffer / Evasive Burn Shimmering Hex Barrier
+  const aegisMat = new THREE.MeshBasicMaterial({
+    color: 0x52f2ff,
+    wireframe: true,
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const aegisDome = new THREE.Mesh(new THREE.IcosahedronGeometry(30, 1), aegisMat);
+  aegisDome.scale.set(1.05, 0.56, 3.1);
+  aegisDome.position.set(0, -5.5, -88);
+  aegisDome.visible = false;
+  group.add(aegisDome);
+
+  // Exterior illumination
   const deckLight = new THREE.PointLight(0x38d9ff, 12, 95, 1.4);
   deckLight.position.set(0, -1.5, -62);
   group.add(deckLight);
@@ -288,7 +390,6 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
   let currentWarpCharge = 0;
   let arrivalFlashLevel = 0;
 
-  // Shield ripple & hull scorch flashes when hostiles hammer the carrier
   const impactFlashes: ImpactFlash[] = [];
   const shieldGeo = new THREE.IcosahedronGeometry(5.5, 1);
 
@@ -334,6 +435,10 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
     targetWarpCharge = 0;
     currentWarpCharge = 0;
     arrivalFlashLevel = 0;
+    bayDoorOpenTimer = 0;
+    bayDoorOpenAmount = 0;
+    turretExtTarget = 0;
+    turretExtCurrent = 0;
     for (let i = impactFlashes.length - 1; i >= 0; i--) {
       const f = impactFlashes[i];
       group.remove(f.mesh);
@@ -341,9 +446,9 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
     }
     impactFlashes.length = 0;
     updateHardpointCollars(store.getSnapshot().hardpoints);
+    syncUpgradeVisuals(store.getSnapshot().upgrades);
   };
 
-  // Register player carrier in central entity store (for 3D hologram projection)
   store.registerEntity({
     id: 'player-carrier',
     kind: 'carrier',
@@ -365,6 +470,12 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
         arrivalFlashLevel = arrivalFlash;
       }
     },
+    pulseBayDoors(durationSec = 3.2) {
+      bayDoorOpenTimer = Math.max(bayDoorOpenTimer, durationSec);
+    },
+    setTurretExtension(progress: number) {
+      turretExtTarget = THREE.MathUtils.clamp(progress, 0, 1);
+    },
     resetVisuals,
     update(dt: number, elapsed: number) {
       const snap = store.getSnapshot();
@@ -375,13 +486,17 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
             ? Math.max(0.05, (1 - snap.destructionProgress) * (0.45 + Math.random() * 0.55))
             : 1.0;
 
-      currentWarpCharge += (targetWarpCharge - currentWarpCharge) * Math.min(1, dt * 5.0);
+      const sublightBoost = snap.sublightTransit ? 0.52 : 0;
+      const evadeBoost = snap.evasiveBurnRemaining > 0 ? 0.65 : 0;
+      const effectiveWarpTarget = Math.max(targetWarpCharge, sublightBoost, evadeBoost);
+
+      currentWarpCharge += (effectiveWarpTarget - currentWarpCharge) * Math.min(1, dt * 5.0);
       arrivalFlashLevel = Math.max(0, arrivalFlashLevel - dt * 1.4);
 
       const warpBoost = currentWarpCharge + arrivalFlashLevel * 1.8;
-      const pulseSpeed = 3.8 + currentWarpCharge * 11.5;
+      const pulseSpeed = 3.8 + currentWarpCharge * 11.5 + (bayDoorOpenTimer > 0 ? 4.5 : 0);
 
-      // Runway sequential landing guide wave flowing aft -> bow (dims/flickers on catastrophic failure)
+      // Runway sequential landing guide wave flowing aft -> bow
       const wavePos = (elapsed * pulseSpeed) % stripCount;
       for (let i = 0; i < stripCount; i++) {
         let dist = Math.abs(i - wavePos);
@@ -391,20 +506,60 @@ export function createCarrierHull(store: GameStore): CarrierHullSystem {
           (0.75 + pulse * 2.4 + warpBoost * 3.2) * powerFactor;
       }
 
+      // Animate Hangar Bay Blast Doors
+      if (bayDoorOpenTimer > 0) {
+        bayDoorOpenTimer = Math.max(0, bayDoorOpenTimer - dt);
+      }
+      const bayTarget = bayDoorOpenTimer > 0 ? 1 : 0;
+      bayDoorOpenAmount += (bayTarget - bayDoorOpenAmount) * Math.min(1, dt * 3.8);
+      const slideOffset = bayDoorOpenAmount * 5.2;
+      bayDoorLeft.position.x = -2.95 - slideOffset;
+      bayDoorRight.position.x = 2.95 + slideOffset;
+      bayDoorBeaconMat.emissiveIntensity =
+        (bayDoorOpenAmount > 0.05
+          ? 1.5 + Math.sin(elapsed * 12) * 1.2
+          : 0.45) * powerFactor;
+      hangarLight.intensity = (10 + bayDoorOpenAmount * 18) * powerFactor;
+
+      // Animate Armored Turret Casemate Hatches synced to turret deployment progress
+      turretExtCurrent += (turretExtTarget - turretExtCurrent) * Math.min(1, dt * 6.5);
+      // Hatches open swiftly during the first 45% of turret extension
+      const hatchOpen = THREE.MathUtils.clamp(turretExtCurrent / 0.45, 0, 1);
+      for (const h of casemateHatches) {
+        h.leftDoor.position.x = h.baseX - 1.0 - hatchOpen * 1.45;
+        h.rightDoor.position.x = h.baseX + 1.0 + hatchOpen * 1.45;
+        h.leftDoor.visible = hatchOpen < 0.98;
+        h.rightDoor.visible = hatchOpen < 0.98;
+      }
+
+      // Animate Aegis Combat Grace Buffer & Evasive Thruster Shield Aura
+      const aegisActive =
+        snap.runPhase === 'active' &&
+        (snap.combatGraceRemaining > 0.05 || snap.evasiveBurnRemaining > 0.05);
+      if (aegisActive) {
+        aegisDome.visible = true;
+        const isEvade = snap.evasiveBurnRemaining > 0.05;
+        aegisMat.color.setHex(isEvade ? 0x38ffaa : 0x52f2ff);
+        const pulse = 0.55 + 0.45 * Math.sin(elapsed * (isEvade ? 10 : 6.5));
+        aegisMat.opacity = (0.1 + pulse * 0.14) * powerFactor;
+        aegisDome.rotation.z = elapsed * 0.14;
+      } else {
+        aegisDome.visible = false;
+        aegisMat.opacity = 0;
+      }
+
       const conduitJitter =
         currentWarpCharge > 0.05 ? Math.sin(elapsed * 28) * 0.45 * currentWarpCharge : 0;
       warpConduitMat.emissiveIntensity = (1.2 + warpBoost * 6.5 + conduitJitter) * powerFactor;
       cyanGlow.emissiveIntensity = (1.8 + warpBoost * 4.5) * powerFactor;
       amberGlow.emissiveIntensity = (2.0 + currentWarpCharge * 1.6) * powerFactor;
       deckLight.intensity = (12 + warpBoost * 28) * powerFactor;
-      hangarLight.intensity = 16 * powerFactor;
       warpProwLight.intensity = (4 + warpBoost * 58) * powerFactor;
 
       const blink = Math.sin(elapsed * 4.5) > 0.35 ? 1 : 0.2;
       portBeacon.scale.setScalar(0.7 + blink * 0.5);
       stbdBeacon.scale.setScalar(0.7 + blink * 0.5);
 
-      // Update shield ripple & hull impact flashes
       for (let i = impactFlashes.length - 1; i >= 0; i--) {
         const f = impactFlashes[i];
         f.age += dt;

@@ -77,6 +77,12 @@ export const CAMERA_PRESETS: Record<CameraPreset, CameraPresetPose> = {
     pitch: 0.04,
     fov: 52,
   },
+  quarters: {
+    position: new THREE.Vector3(0.65, 2.05, 11.25),
+    yaw: -0.12,
+    pitch: -0.15,
+    fov: 54,
+  },
 };
 
 /**
@@ -152,6 +158,18 @@ export const CARRIER_DEFENSE_CONFIG = {
   hullPlatingHullBonus: 150,
   fighterBayMaxLevel: 2,
   fighterBaySlotsPerLevel: 2,
+  turretCalibrationMaxLevel: 3,
+  turretDamageBonusPerLevel: 0.22,
+  turretTrackingBonusPerLevel: 0.2,
+  thrusterDriveMaxLevel: 3,
+  miningBayMaxLevel: 3,
+  baseMiningDrones: 2,
+  miningCycleDurationSec: 6.5,
+  combatGraceWindowSec: 4.5,
+  combatGraceDamageMitigation: 0.8,
+  evasiveBurnDurationSec: 4.2,
+  evasiveBurnBaseCooldownSec: 14.0,
+  evasiveBurnMitigationBase: 0.62,
   baseMaxFighters: 5,
   maxUtilityDrones: 4,
   maxMiningSkiffs: 4,
@@ -190,6 +208,21 @@ export const STATION_REFIT_CONFIG = {
     fighterBay: [
       { credits: 220, salvage: 110, ore: 75 },
       { credits: 360, salvage: 185, ore: 130 },
+    ],
+    turretCalibration: [
+      { credits: 140, salvage: 65, ore: 40 },
+      { credits: 240, salvage: 120, ore: 75 },
+      { credits: 360, salvage: 190, ore: 120 },
+    ],
+    thrusterDrive: [
+      { credits: 130, salvage: 55, ore: 50 },
+      { credits: 225, salvage: 105, ore: 90 },
+      { credits: 340, salvage: 165, ore: 140 },
+    ],
+    miningBay: [
+      { credits: 125, salvage: 50, ore: 45 },
+      { credits: 215, salvage: 95, ore: 85 },
+      { credits: 330, salvage: 150, ore: 135 },
     ],
   },
 } as const;

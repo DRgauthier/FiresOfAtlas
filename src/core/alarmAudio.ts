@@ -215,6 +215,67 @@ export class BridgeAlarmAudio {
     }
   }
 
+  public playMainGunCharge(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    try {
+      const now = ctx.currentTime;
+      // Rising tension lock-on whine + rhythmic warning pings
+      const charge = ctx.createOscillator();
+      const chargeGain = ctx.createGain();
+      charge.type = 'sawtooth';
+      charge.frequency.setValueAtTime(110, now);
+      charge.frequency.exponentialRampToValueAtTime(520, now + 3.4);
+      chargeGain.gain.setValueAtTime(0.004, now);
+      chargeGain.gain.linearRampToValueAtTime(0.042, now + 3.0);
+      chargeGain.gain.exponentialRampToValueAtTime(0.0008, now + 3.6);
+      charge.connect(chargeGain);
+      chargeGain.connect(ctx.destination);
+      this.trackOsc(charge, chargeGain);
+      charge.start(now);
+      charge.stop(now + 3.65);
+
+      for (let i = 0; i < 4; i++) {
+        const start = now + i * 0.72;
+        const ping = ctx.createOscillator();
+        const pGain = ctx.createGain();
+        ping.type = 'square';
+        ping.frequency.setValueAtTime(860 + i * 95, start);
+        pGain.gain.setValueAtTime(0.024, start);
+        pGain.gain.exponentialRampToValueAtTime(0.0006, start + 0.16);
+        ping.connect(pGain);
+        pGain.connect(ctx.destination);
+        this.trackOsc(ping, pGain);
+        ping.start(start);
+        ping.stop(start + 0.18);
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  public playMainGunFire(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    try {
+      const now = ctx.currentTime;
+      const blast = ctx.createOscillator();
+      const gain = ctx.createGain();
+      blast.type = 'sawtooth';
+      blast.frequency.setValueAtTime(180, now);
+      blast.frequency.exponentialRampToValueAtTime(28, now + 1.15);
+      gain.gain.setValueAtTime(0.085, now);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 1.25);
+      blast.connect(gain);
+      gain.connect(ctx.destination);
+      this.trackOsc(blast, gain);
+      blast.start(now);
+      blast.stop(now + 1.3);
+    } catch {
+      // Ignore
+    }
+  }
+
   public stopAll(): void {
     for (let i = this.activeNodes.length - 1; i >= 0; i--) {
       const { osc, gain } = this.activeNodes[i];

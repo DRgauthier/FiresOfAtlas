@@ -55,16 +55,24 @@ export function createFlightOpsModal(
         </div>
       </header>
 
-      <!-- Hangar Readiness Status Bar -->
+      <!-- Hangar Readiness Status Bar & Granular Per-Fighter Duty Roster -->
       <section class="fo-readiness-bar">
         <div class="fo-readiness-metrics">
           <div class="fo-readiness-counts">
+            <div class="fo-count-chip docked">
+              <span>BAY RESERVE:</span>
+              <strong id="fo-count-docked">2</strong>
+            </div>
             <div class="fo-count-chip cap">
-              <span>DEFENDING CARRIER (CAP):</span>
-              <strong id="fo-count-cap">5</strong>
+              <span>ESCORT (CAP):</span>
+              <strong id="fo-count-cap">3</strong>
+            </div>
+            <div class="fo-count-chip strike">
+              <span>STRIKE / OPS:</span>
+              <strong id="fo-count-strike">0</strong>
             </div>
             <div class="fo-count-chip deployed">
-              <span>DEPLOYED:</span>
+              <span>OFF-GRID:</span>
               <strong id="fo-count-deployed">0</strong>
             </div>
             <div class="fo-count-chip damaged" id="fo-chip-damaged" style="display:none;">
@@ -72,8 +80,13 @@ export function createFlightOpsModal(
               <strong id="fo-count-damaged">0</strong>
             </div>
             <div class="fo-count-chip destroyed">
-              <span>LOST/DESTROYED:</span>
+              <span>LOST:</span>
               <strong id="fo-count-destroyed">0</strong>
+            </div>
+            <div class="fo-quick-orders">
+              <button type="button" class="fo-qorder-btn dock" data-fo-all="docked">STOW ALL</button>
+              <button type="button" class="fo-qorder-btn cap" data-fo-all="cap">ALL ESCORT</button>
+              <button type="button" class="fo-qorder-btn strike" data-fo-all="strike">ALL STRIKE</button>
             </div>
           </div>
           <div class="fo-wing-roster" id="fo-wing-roster"></div>
@@ -132,7 +145,9 @@ export function createFlightOpsModal(
   const sectorBadge = backdrop.querySelector('#fo-sector-badge') as HTMLElement;
   const boardSectorLabel = backdrop.querySelector('#fo-board-sector-label') as HTMLElement;
 
+  const countDockedEl = backdrop.querySelector('#fo-count-docked') as HTMLElement;
   const countCapEl = backdrop.querySelector('#fo-count-cap') as HTMLElement;
+  const countStrikeEl = backdrop.querySelector('#fo-count-strike') as HTMLElement;
   const countDeployedEl = backdrop.querySelector('#fo-count-deployed') as HTMLElement;
   const chipDamagedEl = backdrop.querySelector('#fo-chip-damaged') as HTMLElement;
   const countDamagedEl = backdrop.querySelector('#fo-count-damaged') as HTMLElement;
@@ -168,6 +183,22 @@ export function createFlightOpsModal(
 
   shell.addEventListener('click', (e) => {
     e.stopPropagation();
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+
+    const allBtn = target.closest<HTMLButtonElement>('[data-fo-all]');
+    if (allBtn) {
+      const duty = allBtn.dataset.foAll as 'docked' | 'cap' | 'strike' | undefined;
+      if (duty) store.setAllFightersDuty(duty);
+      return;
+    }
+
+    const slotBtn = target.closest<HTMLButtonElement>('[data-fo-duty]');
+    if (slotBtn && !slotBtn.disabled) {
+      const fId = slotBtn.dataset.foFighter;
+      const duty = slotBtn.dataset.foDuty as 'docked' | 'cap' | 'strike' | undefined;
+      if (fId && duty) store.setFighterDuty(fId, duty);
+    }
   });
 
   btnFabricate.addEventListener('click', () => {
@@ -218,12 +249,16 @@ export function createFlightOpsModal(
   let lastLogSignature = '';
 
   const renderReadinessAndFab = (snap: GameStateSnapshot): void => {
+    const dockedCount = snap.fighterPool.filter((f) => f.status === 'docked').length;
     const capCount = snap.fighterPool.filter((f) => f.status === 'cap').length;
+    const strikeCount = snap.fighterPool.filter((f) => f.status === 'strike').length;
     const deployedCount = snap.fighterPool.filter((f) => f.status === 'deployed').length;
     const damagedCount = snap.fighterPool.filter((f) => f.status === 'damaged').length;
     const destroyedCount = snap.fighterPool.filter((f) => f.status === 'destroyed').length;
 
+    countDockedEl.textContent = String(dockedCount);
     countCapEl.textContent = String(capCount);
+    countStrikeEl.textContent = String(strikeCount);
     countDeployedEl.textContent = String(deployedCount);
     countDamagedEl.textContent = String(damagedCount);
     chipDamagedEl.style.display = damagedCount > 0 ? 'inline-flex' : 'none';
@@ -236,15 +271,52 @@ export function createFlightOpsModal(
       lastRosterSignature = rosterSig;
       wingRosterEl.innerHTML = snap.fighterPool
         .map((f) => {
+          const locked =
+            f.status === 'deployed' || f.status === 'damaged' || f.status === 'destroyed';
           const statusLabel =
-            f.status === 'cap'
-              ? 'CAP'
-              : f.status === 'deployed'
-                ? 'DEPLOYED'
-                : f.status === 'damaged'
-                  ? `REPAIR ${Math.ceil(f.repairRemaining)}s`
-                  : 'LOST';
-          return `<span class="fo-wing-pill status-${f.status}">${f.callsign} <em>${statusLabel}</em></span>`;
+            f.status === 'docked'
+              ? 'BAY RESERVE'
+              : f.status === 'cap'
+                ? 'ESCORT'
+                : f.status === 'strike'
+                  ? 'STRIKE/OPS'
+                  : f.status === 'deployed'
+                    ? 'OFF-GRID'
+                    : f.status === 'damaged'
+                      ? `REPAIR ${Math.ceil(f.repairRemaining)}s`
+                      : 'LOST';
+
+          return `
+            <div class="fo-wing-slot status-${f.status}">
+              <div class="fo-wing-slot-head">
+                <strong>${f.callsign}</strong>
+                <em>${statusLabel}</em>
+              </div>
+              <div class="fo-wing-slot-controls">
+                <button
+                  type="button"
+                  class="fo-slot-btn dock ${f.status === 'docked' ? 'active' : ''}"
+                  data-fo-fighter="${f.id}"
+                  data-fo-duty="docked"
+                  ${locked ? 'disabled' : ''}
+                >DOCK</button>
+                <button
+                  type="button"
+                  class="fo-slot-btn cap ${f.status === 'cap' ? 'active' : ''}"
+                  data-fo-fighter="${f.id}"
+                  data-fo-duty="cap"
+                  ${locked ? 'disabled' : ''}
+                >ESCORT</button>
+                <button
+                  type="button"
+                  class="fo-slot-btn strike ${f.status === 'strike' ? 'active' : ''}"
+                  data-fo-fighter="${f.id}"
+                  data-fo-duty="strike"
+                  ${locked ? 'disabled' : ''}
+                >STRIKE</button>
+              </div>
+            </div>
+          `;
         })
         .join('');
     }
@@ -258,7 +330,7 @@ export function createFlightOpsModal(
       btnFabricate.classList.remove('ready');
       btnFabricate.classList.add('building');
       btnFabricate.textContent = `FABRICATING ${job.callsign} (${rem.toFixed(1)}s)`;
-      fabMetaEl.textContent = 'Assembly gantry active — launching to CAP upon completion';
+      fabMetaEl.textContent = 'Assembly gantry active — launching to Escort CAP upon completion';
       fabProgressWrap.style.display = 'block';
       fabProgressFill.style.width = `${pct.toFixed(1)}%`;
     } else {
@@ -287,7 +359,9 @@ export function createFlightOpsModal(
   };
 
   const renderMissionBoard = (snap: GameStateSnapshot): void => {
-    const capCount = snap.fighterPool.filter((f) => f.status === 'cap').length;
+    const capCount = snap.fighterPool.filter(
+      (f) => f.status === 'cap' || f.status === 'strike' || f.status === 'docked',
+    ).length;
     const isIdle = snap.travelState === 'idle';
 
     // Ensure every contract has a valid fighter selection

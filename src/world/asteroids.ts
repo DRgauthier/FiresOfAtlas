@@ -1,13 +1,14 @@
 import * as THREE from 'three';
 import { PALETTE, WORLD_CONFIG } from '../core/config';
 import type { GameStore } from '../core/state';
-import type { SectorNode, TrackedEntity, Updatable } from '../core/types';
+import type { SectorNode, SectorWaypoint, TrackedEntity, Updatable } from '../core/types';
 import { SECTOR_TIER_META } from './galaxy';
 import { enforceCarrierBridgeClearance } from './hullBounds';
 
 export interface AsteroidFieldSystem extends Updatable {
   group: THREE.Group;
-  populateForSector: (sector: SectorNode) => void;
+  populateForSector: (sector: SectorNode, waypoint?: SectorWaypoint) => void;
+  getMineablePositions: () => THREE.Vector3[];
   beginWarpStreamOut: () => void;
   clearField: () => void;
 }
@@ -20,6 +21,8 @@ interface FieldActor {
   orbitRadius: number;
   orbitSpeed: number;
   baseY: number;
+  isMineable: boolean;
+  isBackgroundParallax: boolean;
   beaconMat?: THREE.MeshBasicMaterial;
   beaconPhase?: number;
 }
@@ -50,9 +53,6 @@ function createRockGeometry(radius: number, seed: number, jaggedness = 0.48): TH
   return geo;
 }
 
-/**
- * Creates a procedural shattered derelict ship hull chunk for Lawless sectors.
- */
 function createDerelictHullMesh(
   rand: () => number,
 ): { root: THREE.Group; beaconMat: THREE.MeshBasicMaterial } {
@@ -81,14 +81,12 @@ function createDerelictHullMesh(
 
   const scale = 1.0 + rand() * 0.55;
 
-  // Torn main hull section
   const spine = new THREE.Mesh(
     new THREE.BoxGeometry(10 * scale, 4.2 * scale, 22 * scale),
     hullDark,
   );
   root.add(spine);
 
-  // Broken side armor plate canted off-axis
   const plate = new THREE.Mesh(
     new THREE.BoxGeometry(7.5 * scale, 1.4 * scale, 14 * scale),
     hullScorched,
@@ -97,7 +95,6 @@ function createDerelictHullMesh(
   plate.rotation.set(0.22, 0.35, -0.45);
   root.add(plate);
 
-  // Exposed skeletal hull ribs sticking out of the sheared bow
   for (let i = 0; i < 4; i++) {
     const girder = new THREE.Mesh(
       new THREE.BoxGeometry(0.65 * scale, 0.65 * scale, (7 + rand() * 6) * scale),
@@ -112,7 +109,6 @@ function createDerelictHullMesh(
     root.add(girder);
   }
 
-  // Faint flickering emergency wreck strobe
   const beacon = new THREE.Mesh(new THREE.OctahedronGeometry(0.8 * scale, 0), beaconMat);
   beacon.position.set(-3.2 * scale, 2.7 * scale, 4.5 * scale);
   root.add(beacon);
@@ -154,19 +150,29 @@ export function createAsteroidField(store: GameStore): AsteroidFieldSystem {
     streamSpeed = 0;
   };
 
-  const populateForSector = (sector: SectorNode): void => {
+  const populateForSector = (sector: SectorNode, waypoint?: SectorWaypoint): void => {
     clearField();
     spawnFadeIn = 0.01;
 
+    const activeWp = waypoint ?? store.getCurrentWaypoint();
+    const isDenseCluster = activeWp?.type === 'asteroid_cluster';
+    const isSalvageField = activeWp?.type === 'salvage_field';
+
     const meta = SECTOR_TIER_META[sector.type];
-    let seed = sector.seed * 7 + 4201;
+    const wpHash = activeWp ? activeWp.x * 31 + activeWp.z * 17 : 0;
+    let seed = Math.abs(sector.seed * 7 + wpHash + 4201) % 2147483640 + 1;
     const rand = (): number => {
       seed = (seed * 16807) % 2147483647;
       return (seed - 1) / 2147483646;
     };
 
     const countRange = meta.asteroidCountMax - meta.asteroidCountMin;
-    const asteroidCount = meta.asteroidCountMin + Math.floor(rand() * (countRange + 1));
+    let asteroidCount = meta.asteroidCountMin + Math.floor(rand() * (countRange + 1));
+    if (isDenseCluster) {
+      asteroidCount = Math.max(28, asteroidCount + 14);
+    } else if (activeWp?.type === 'friendly_station') {
+      asteroidCount = Math.min(10, asteroidCount);
+    }
 
     const rockTintHex =
       sector.type === 'civilized'
@@ -178,12 +184,17 @@ export function createAsteroidField(store: GameStore): AsteroidFieldSystem {
     const spinMultiplier = sector.type === 'lawless' ? 1.85 : sector.type === 'frontier' ? 1.0 : 0.55;
 
     for (let i = 0; i < asteroidCount; i++) {
-      const radius =
-        sector.type === 'civilized'
-          ? 4.5 + rand() * 8.5
-          : sector.type === 'lawless'
-            ? 5.0 + rand() * 14.0
-            : 5.5 + rand() * 11.5;
+      // Last 30% of rocks sit at deep parallax background distance/altitude to convey expansive 2D plane
+      const isParallaxProp = i >= Math.floor(asteroidCount * 0.72);
+      const radius = isParallaxProp
+        ? 10.0 + rand() * 18.0
+        : isDenseCluster
+          ? 5.8 + rand() * 12.5
+          : sector.type === 'civilized'
+            ? 4.5 + rand() * 8.5
+            : sector.type === 'lawless'
+              ? 5.0 + rand() * 14.0
+              : 5.5 + rand() * 11.5;
 
       const geo = createRockGeometry(radius, sector.seed + i * 53, jaggedness);
       const toneOffset = (rand() - 0.5) * 0.14;
@@ -191,7 +202,7 @@ export function createAsteroidField(store: GameStore): AsteroidFieldSystem {
       const mat = new THREE.MeshStandardMaterial({
         color: baseColor,
         roughness: 0.92,
-        metalness: sector.type === 'lawless' ? 0.18 : 0.12,
+        metalness: isDenseCluster ? 0.24 : sector.type === 'lawless' ? 0.18 : 0.12,
         flatShading: true,
       });
 
@@ -199,18 +210,20 @@ export function createAsteroidField(store: GameStore): AsteroidFieldSystem {
       const rockMesh = new THREE.Mesh(geo, mat);
       rockGroup.add(rockMesh);
 
-      // Frontier sectors feature glowing mineable mineral crystal nodes on ~45% of rocks
-      if (sector.type === 'frontier' && rand() < 0.46) {
-        const oreColor = rand() > 0.45 ? 0xf5b342 : 0x45e8a8;
+      // Rich glowing mineral crystal veins in Dense Asteroid Clusters and Frontier belts
+      const crystalChance = isDenseCluster ? 0.76 : sector.type === 'frontier' ? 0.46 : 0.15;
+      const hasCrystals = !isParallaxProp && rand() < crystalChance;
+      if (hasCrystals) {
+        const oreColor = rand() > 0.42 ? 0xf5b342 : 0x45e8a8;
         const crystalMat = new THREE.MeshStandardMaterial({
           color: oreColor,
           emissive: oreColor,
-          emissiveIntensity: 1.55,
+          emissiveIntensity: isDenseCluster ? 1.85 : 1.55,
           roughness: 0.25,
           metalness: 0.3,
           flatShading: true,
         });
-        const nodeCount = 2 + Math.floor(rand() * 3);
+        const nodeCount = (isDenseCluster ? 3 : 2) + Math.floor(rand() * 3);
         for (let c = 0; c < nodeCount; c++) {
           const crystalGeo = new THREE.OctahedronGeometry(radius * (0.2 + rand() * 0.14), 0);
           const crystal = new THREE.Mesh(crystalGeo, crystalMat);
@@ -228,17 +241,34 @@ export function createAsteroidField(store: GameStore): AsteroidFieldSystem {
         }
       }
 
-      // Distribute across forward vista (weighted so player sees clear density difference!) and flanks
-      const forwardCount = Math.ceil(asteroidCount * 0.62);
-      const angle =
-        i < forwardCount
-          ? -Math.PI * 0.9 + (i / Math.max(1, forwardCount - 1)) * Math.PI * 0.8 + (rand() - 0.5) * 0.16
-          : Math.PI * 0.12 + ((i - forwardCount) / Math.max(1, asteroidCount - forwardCount)) * Math.PI * 0.76;
+      const forwardCount = Math.ceil(asteroidCount * 0.68);
+      const angle = isParallaxProp
+        ? -Math.PI * 0.94 + rand() * Math.PI * 0.88
+        : i < forwardCount
+          ? -Math.PI * 0.88 +
+            (i / Math.max(1, forwardCount - 1)) * Math.PI * 0.76 +
+            (rand() - 0.5) * 0.14
+          : Math.PI * 0.12 +
+            ((i - forwardCount) / Math.max(1, asteroidCount - forwardCount)) * Math.PI * 0.76;
 
-      const minR = sector.type === 'civilized' ? 210 : sector.type === 'lawless' ? 128 : 155;
-      const spanR = sector.type === 'civilized' ? 195 : sector.type === 'lawless' ? 225 : 210;
+      const minR = isParallaxProp
+        ? 440
+        : isDenseCluster
+          ? 122
+          : sector.type === 'civilized'
+            ? 210
+            : sector.type === 'lawless'
+              ? 135
+              : 155;
+      const spanR = isParallaxProp
+        ? 340
+        : isDenseCluster
+          ? 165
+          : sector.type === 'civilized'
+            ? 195
+            : 215;
       const orbitRadius = minR + rand() * spanR;
-      const baseY = -36 + rand() * 98;
+      const baseY = isParallaxProp ? -72 + rand() * 190 : -28 + rand() * 88;
 
       const x = WORLD_CONFIG.carrierCenter.x + Math.cos(angle) * orbitRadius;
       const z = WORLD_CONFIG.carrierCenter.z + Math.sin(angle) * orbitRadius;
@@ -254,7 +284,7 @@ export function createAsteroidField(store: GameStore): AsteroidFieldSystem {
         position: rockGroup.position.clone(),
         quaternion: rockGroup.quaternion.clone(),
         radius,
-        active: true,
+        active: !isParallaxProp,
       };
       store.registerEntity(entity);
 
@@ -268,17 +298,25 @@ export function createAsteroidField(store: GameStore): AsteroidFieldSystem {
         ),
         orbitAngle: angle,
         orbitRadius,
-        orbitSpeed: (rand() > 0.5 ? 1 : -1) * (0.003 + rand() * 0.007),
+        orbitSpeed: (rand() > 0.5 ? 1 : -1) * (isParallaxProp ? 0.0012 : 0.003 + rand() * 0.006),
         baseY,
+        isMineable: !isParallaxProp && (isDenseCluster || hasCrystals) && rockGroup.position.z < -120,
+        isBackgroundParallax: isParallaxProp,
       });
     }
 
-    // Spawn procedural shattered derelict ship hulls in Lawless sectors
-    for (let d = 0; d < meta.derelictCount; d++) {
+    // Spawn procedural shattered derelict ship hulls in Lawless sectors OR Salvage Field waypoints
+    const derelictCount = isSalvageField
+      ? Math.max(5, meta.derelictCount + 3)
+      : meta.derelictCount;
+    for (let d = 0; d < derelictCount; d++) {
       const { root, beaconMat } = createDerelictHullMesh(rand);
-      const angle = -Math.PI * 0.82 + (d / Math.max(1, meta.derelictCount - 1)) * Math.PI * 0.64 + (rand() - 0.5) * 0.15;
-      const orbitRadius = 148 + rand() * 135;
-      const baseY = -12 + rand() * 58;
+      const angle =
+        -Math.PI * 0.82 +
+        (d / Math.max(1, derelictCount - 1)) * Math.PI * 0.64 +
+        (rand() - 0.5) * 0.14;
+      const orbitRadius = (isSalvageField ? 128 : 148) + rand() * 135;
+      const baseY = -10 + rand() * 54;
 
       const x = WORLD_CONFIG.carrierCenter.x + Math.cos(angle) * orbitRadius;
       const z = WORLD_CONFIG.carrierCenter.z + Math.sin(angle) * orbitRadius;
@@ -310,38 +348,55 @@ export function createAsteroidField(store: GameStore): AsteroidFieldSystem {
         orbitRadius,
         orbitSpeed: (rand() > 0.5 ? 1 : -1) * 0.0025,
         baseY,
+        isMineable: isSalvageField,
+        isBackgroundParallax: false,
         beaconMat,
         beaconPhase: rand() * Math.PI * 2,
       });
     }
   };
 
-  // Populate initial starting sector immediately
-  populateForSector(store.getSnapshot().currentSector);
+  populateForSector(store.getSnapshot().currentSector, store.getCurrentWaypoint());
   spawnFadeIn = 1.0;
   for (const a of actors) a.mesh.scale.setScalar(1.0);
 
   return {
     group,
     populateForSector,
+    getMineablePositions(): THREE.Vector3[] {
+      const list: THREE.Vector3[] = [];
+      for (const a of actors) {
+        if (a.isMineable) {
+          list.push(a.mesh.position);
+        }
+      }
+      if (list.length === 0) {
+        for (const a of actors) {
+          if (!a.isBackgroundParallax && a.mesh.position.z < -115) {
+            list.push(a.mesh.position);
+          }
+        }
+      }
+      return list;
+    },
     beginWarpStreamOut() {
       streamingOut = true;
       streamSpeed = 120;
     },
     clearField,
     update(dt: number, elapsed: number) {
+      const snap = store.getSnapshot();
+
       if (streamingOut) {
         streamSpeed = Math.min(980, streamSpeed + dt * 740);
         for (let i = actors.length - 1; i >= 0; i--) {
           const a = actors[i];
           a.mesh.position.z += streamSpeed * dt;
-          // Strongly push objects laterally away from centerline so none clip through the bridge cabin
           if (Math.abs(a.mesh.position.x) < 52) {
             a.mesh.position.x += (a.mesh.position.x >= 0 ? 1 : -1) * dt * 210;
           }
           a.mesh.rotation.x += a.rotVel.x * dt * 2.5;
           a.mesh.rotation.y += a.rotVel.y * dt * 2.5;
-          // Stretch slightly along Z while streaming backward past viewport
           const stretch = 1 + Math.min(2.6, streamSpeed / 360);
           const fadeScale = Math.max(0.01, 1 - Math.max(0, (a.mesh.position.z + 24) / 96));
           a.mesh.scale.set(fadeScale, fadeScale, fadeScale * stretch);
@@ -369,21 +424,23 @@ export function createAsteroidField(store: GameStore): AsteroidFieldSystem {
         spawnFadeIn = Math.min(1.0, spawnFadeIn + dt * 1.75);
       }
       const easeScale = 1 - Math.pow(1 - spawnFadeIn, 3);
+      const transitBoost = snap.sublightTransit ? Math.sin(snap.sublightTransit.progress * Math.PI) : 0;
 
       const center = WORLD_CONFIG.carrierCenter;
       for (let i = 0; i < actors.length; i++) {
         const a = actors[i];
         a.orbitAngle += a.orbitSpeed * dt;
+        const parallaxShiftZ = transitBoost * (a.isBackgroundParallax ? 55 : 145);
         a.mesh.position.set(
           center.x + Math.cos(a.orbitAngle) * a.orbitRadius,
           a.baseY + Math.sin(elapsed * 0.25 + i) * 3.5,
-          center.z + Math.sin(a.orbitAngle) * a.orbitRadius,
+          center.z + Math.sin(a.orbitAngle) * a.orbitRadius + parallaxShiftZ,
         );
         enforceCarrierBridgeClearance(a.mesh.position, a.entity.radius + 10);
         a.mesh.rotation.x += a.rotVel.x * dt;
         a.mesh.rotation.y += a.rotVel.y * dt;
         a.mesh.rotation.z += a.rotVel.z * dt;
-        a.mesh.scale.setScalar(easeScale);
+        a.mesh.scale.setScalar(easeScale * (1 - transitBoost * 0.28));
 
         if (a.beaconMat && a.beaconPhase !== undefined) {
           const pulse = Math.sin(elapsed * 3.6 + a.beaconPhase) > 0.45 ? 1 : 0.15;

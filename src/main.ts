@@ -14,7 +14,9 @@ import { GameStore } from './core/state';
 import { createTacticalHologram } from './hologram/tacticalHologram';
 import { createBridgeUi } from './ui/bridgeUi';
 import { createFlightOpsModal } from './ui/flightOpsModal';
+import { createHolotableOverlay } from './ui/holotableOverlay';
 import { createNavigatorModal } from './ui/navigatorModal';
+import { createQuartersModal } from './ui/quartersModal';
 import { createStationModal } from './ui/stationModal';
 import { createVesselLostModal } from './ui/vesselLostModal';
 import { createAsteroidField } from './world/asteroids';
@@ -36,47 +38,62 @@ function bootstrap(): void {
   const ctx = createSceneContext(canvas);
   const alarmAudio = new BridgeAlarmAudio();
 
-  // 2. Exterior space environment, carrier hull, asteroid field, and Safe-Harbor station
+  // 2. Exterior space environment, carrier hull, and asteroid/derelict fields
   const spaceEnv = createSpaceEnvironment(ctx.scene);
   const carrierHull = createCarrierHull(store);
   const asteroids = createAsteroidField(store);
-  const safeHarborStation = createSafeHarborStation(store);
-  ctx.scene.add(
-    spaceEnv.group,
-    carrierHull.group,
-    asteroids.group,
-    safeHarborStation.group,
-  );
 
-  // 3. Autonomous combat systems (VFX, projectiles, fighters/raiders/freighters, modular deck turrets)
+  // 3. Autonomous combat systems (VFX, projectiles, sleek fighters, mining drones, capital ships, extending turrets)
   const vfx = createVfxSystem();
   let combatManagerRef: ReturnType<typeof createCombatManager> | null = null;
+  const getHostiles = () => (combatManagerRef ? combatManagerRef.getHostileTargets() : []);
+
   const projectiles = createProjectileSystem(
     vfx,
-    () => (combatManagerRef ? combatManagerRef.getHostileTargets() : []),
+    getHostiles,
     (pos, damage, attacker) => {
       const hadShield = store.getSnapshot().carrierShield > 0;
       store.applyCarrierDamage(damage, attacker, pos);
       return hadShield;
     },
   );
-  const combatManager = createCombatManager(store, projectiles, vfx);
+  const combatManager = createCombatManager(store, projectiles, vfx, {
+    onBayDoorsActivity: (dur) => carrierHull.pulseBayDoors(dur),
+    onMainGunCharge: () => alarmAudio.playMainGunCharge(),
+    onMainGunFire: () => alarmAudio.playMainGunFire(),
+    getMineablePositions: () => asteroids.getMineablePositions(),
+  });
   combatManagerRef = combatManager;
+
+  // Friendly / Contested Orbital Station (defends itself during Station vs. Capital Skirmishes!)
+  const safeHarborStation = createSafeHarborStation(store, projectiles, vfx, getHostiles);
+
   const turrets = createTurretSystem(
     store,
     projectiles,
     vfx,
-    () => combatManager.getHostileTargets(),
+    getHostiles,
+    (deployProgress) => carrierHull.setTurretExtension(deployProgress),
   );
-  ctx.scene.add(vfx.group, projectiles.group, combatManager.group, turrets.group);
 
-  // 4. First-person bridge interior, stylized crew stations, and live 3D hologram
+  ctx.scene.add(
+    spaceEnv.group,
+    carrierHull.group,
+    asteroids.group,
+    safeHarborStation.group,
+    vfx.group,
+    projectiles.group,
+    combatManager.group,
+    turrets.group,
+  );
+
+  // 4. First-person bridge interior (+ Captain's Quarters), stylized crew stations, and live 3D hologram
   const bridgeInterior = createBridgeInterior(store);
   const crewStations = createCrewStations(store);
   const hologram = createTacticalHologram(store);
   ctx.scene.add(bridgeInterior.group, crewStations.group, hologram.group);
 
-  // 5. Real-time Warp Transit & Viewport Spectacle System
+  // 5. Real-time Warp Transit & 2D Waypoint Arrival Choreography
   const warpTravel = createWarpTravelSystem({
     store,
     spaceEnv,
@@ -89,7 +106,14 @@ function bootstrap(): void {
   });
   ctx.scene.add(warpTravel.group);
 
-  // Wire carrier damage visual & audio feedback (Milestone 4)
+  store.onWaypointArrived((waypoint, sector) => {
+    projectiles.clearAll();
+    asteroids.populateForSector(sector, waypoint);
+    combatManager.applyWaypoint(waypoint, sector);
+    hologram.triggerArrivalSweep();
+  });
+
+  // Wire carrier damage visual & audio feedback
   store.onCarrierDamage((ev) => {
     const impactPos =
       ev.hitPos ??
@@ -124,13 +148,14 @@ function bootstrap(): void {
   // Clean, leak-free permadeath career reset across all 3D world & audio subsystems
   store.onRunReset(() => {
     const startSector = store.getSnapshot().currentSector;
+    const startWp = store.getCurrentWaypoint();
     alarmAudio.stopAll();
     projectiles.clearAll();
     vfx.clearAll();
     carrierHull.resetVisuals();
     bridgeInterior.resetVisuals();
     warpTravel.reset(startSector);
-    asteroids.populateForSector(startSector);
+    asteroids.populateForSector(startSector, startWp);
     combatManager.resetForNewRun(startSector);
     hologram.triggerArrivalSweep();
   });
@@ -171,8 +196,13 @@ function bootstrap(): void {
     );
   });
 
-  // 6. First-person commander camera & raycast interaction controller
-  const interactables = [...crewStations.interactables, bridgeInterior.holotableCollider];
+  // 6. First-person commander camera & raycast interaction controller (Bridge + Holotable Waypoints + Captain's Quarters)
+  const interactables = [
+    ...crewStations.interactables,
+    bridgeInterior.holotableCollider,
+    bridgeInterior.quartersDoorCollider,
+    bridgeInterior.quartersTerminalCollider,
+  ];
   const cameraController = createCommanderCamera(
     ctx.camera,
     ctx.canvas,
@@ -181,19 +211,24 @@ function bootstrap(): void {
     {
       rotateBy: (deltaYaw) => hologram.rotateBy(deltaYaw),
       zoomByWheel: (deltaY) => hologram.zoomByWheel(deltaY),
+      getWaypointInteractables: () => hologram.getWaypointInteractables(),
     },
   );
 
-  // 7. Sci-fi UI overlays: Bridge HUD, Navigator Map, Flight Ops, Safe-Harbor Station & Vessel Lost
-  const bridgeUi = createBridgeUi(uiRoot, store, ctx.camera, (station) =>
-    crewStations.getLabelAnchor(station),
-  );
+  // 7. Sci-fi UI overlays: Bridge HUD, Holotable 2D Plane, Navigator Map, Flight Ops, Station, Quarters & Vessel Lost
+  const bridgeUi = createBridgeUi(uiRoot, store, ctx.camera, {
+    getCrewAnchor: (station) => crewStations.getLabelAnchor(station),
+    quartersDoorAnchor: bridgeInterior.quartersDoorAnchor,
+    quartersTerminalAnchor: bridgeInterior.quartersTerminalAnchor,
+  });
+  createHolotableOverlay(uiRoot, store);
   createNavigatorModal(uiRoot, store);
   createFlightOpsModal(uiRoot, store);
   createStationModal(uiRoot, store);
+  createQuartersModal(uiRoot, store);
   createVesselLostModal(uiRoot, store);
 
-  // 8. Real-time Squadron Deployment, Fabrication & Carrier Integrity Tick System
+  // 8. Real-time Squadron Deployment, Mining Ops, Fabrication & Carrier Integrity Tick System
   const deploymentSystem = createDeploymentSystem(store);
 
   // 9. Start unified simulation & render loop

@@ -22,9 +22,16 @@ import {
   createGalaxyGraph,
   type GalaxyGraph,
 } from '../world/galaxy';
+import {
+  computeSublightDuration,
+  computeWaypointDistance,
+  generateSectorWaypoints,
+  getDefaultStartingWaypoint,
+} from '../world/sectorPlane';
 import type {
   ActiveDeployment,
   CameraPreset,
+  CapitalTelegraphState,
   CarrierAlert,
   CarrierDamageEvent,
   CarrierHardpointLoadout,
@@ -32,14 +39,19 @@ import type {
   CombatDropEvent,
   CrewStationId,
   DeploymentLogEntry,
+  FighterDutyOrder,
   FighterUnit,
   FlightOpsVisualEvent,
   GameStateSnapshot,
   HardpointSlotId,
+  HoloViewMode,
   InteractiveTarget,
+  MiningOpsState,
   NavigatorBanner,
   RunStats,
   SectorNode,
+  SectorWaypoint,
+  SublightTransitState,
   TrackedEntity,
   TravelState,
   TurretWeaponType,
@@ -48,20 +60,33 @@ import type {
 type StateListener = (state: GameStateSnapshot) => void;
 type ActionHandler = () => void;
 type WarpRequestHandler = (from: SectorNode, to: SectorNode) => void;
+type WaypointArrivedHandler = (waypoint: SectorWaypoint, sector: SectorNode) => void;
 type FlightOpsVisualHandler = (event: FlightOpsVisualEvent) => void;
 type CombatDropHandler = (event: CombatDropEvent) => void;
 type CarrierDamageHandler = (event: CarrierDamageEvent) => void;
 type LoadoutChangedHandler = (hardpoints: CarrierHardpointLoadout) => void;
+type UpgradesChangedHandler = (upgrades: CarrierUpgrades) => void;
 
-export type StationUpgradeKind = 'shieldArray' | 'hullPlating' | 'fighterBay';
+export type CarrierUpgradeKind =
+  | 'shieldArray'
+  | 'hullPlating'
+  | 'fighterBay'
+  | 'turretCalibration'
+  | 'thrusterDrive'
+  | 'miningBay';
+
+export type StationUpgradeKind = CarrierUpgradeKind;
 
 function createInitialFighterPool(count: number): FighterUnit[] {
   const pool: FighterUnit[] = [];
   for (let i = 0; i < count; i++) {
+    // Launch 3 interceptors on active Escort CAP and hold 2 safely docked in reserve bays
+    // so commanders immediately experience both active wing cover and performative bay launches.
+    const initialStatus = i < Math.min(3, count) ? 'cap' : 'docked';
     pool.push({
       id: `fighter-${i + 1}`,
       callsign: `VIPER-${i + 1}`,
-      status: 'cap',
+      status: initialStatus,
       deploymentId: null,
       repairRemaining: 0,
       repairDuration: HANGAR_REPAIR_DURATION_SEC,
@@ -70,10 +95,10 @@ function createInitialFighterPool(count: number): FighterUnit[] {
   return pool;
 }
 
-function countByStatus(pool: FighterUnit[], status: FighterUnit['status']): number {
+function countActiveInSpaceFighters(pool: FighterUnit[]): number {
   let n = 0;
   for (let i = 0; i < pool.length; i++) {
-    if (pool[i].status === status) n++;
+    if (pool[i].status === 'cap' || pool[i].status === 'strike') n++;
   }
   return n;
 }
@@ -86,11 +111,92 @@ function computeShieldRegenRate(upgrades: CarrierUpgrades, utilityDrones: number
   );
 }
 
+function computeMaxMiningDrones(upgrades: CarrierUpgrades): number {
+  return CARRIER_DEFENSE_CONFIG.baseMiningDrones + upgrades.miningBayLevel;
+}
+
+function createMiningOpsState(
+  waypoint: SectorWaypoint | undefined,
+  upgrades: CarrierUpgrades,
+  miningSkiffs: number,
+  strikeSupportCount: number,
+  prevTotalOre = 0,
+  prevTotalSalvage = 0,
+): MiningOpsState {
+  const maxDrones = computeMaxMiningDrones(upgrades);
+  const canMine =
+    waypoint !== undefined &&
+    (waypoint.type === 'asteroid_cluster' || waypoint.type === 'salvage_field');
+
+  if (!canMine || !waypoint) {
+    return {
+      active: false,
+      waypointName: null,
+      activeDrones: 0,
+      maxDrones,
+      cycleProgress: 0,
+      orePerCycle: 0,
+      salvagePerCycle: 0,
+      totalExtractedOre: prevTotalOre,
+      totalExtractedSalvage: prevTotalSalvage,
+    };
+  }
+
+  const effMul =
+    1 +
+    upgrades.miningBayLevel * 0.32 +
+    miningSkiffs * CARRIER_DEFENSE_CONFIG.miningSkiffYieldBonus +
+    strikeSupportCount * 0.18;
+  const isCluster = waypoint.type === 'asteroid_cluster';
+  const orePerCycle = Math.max(
+    isCluster ? 6 : 2,
+    Math.round((waypoint.oreRichness * (isCluster ? 4.2 : 1.5)) * effMul),
+  );
+  const salvagePerCycle = Math.max(
+    isCluster ? 2 : 6,
+    Math.round((waypoint.salvageRichness * (isCluster ? 1.8 : 4.2)) * effMul),
+  );
+
+  return {
+    active: true,
+    waypointName: waypoint.name,
+    activeDrones: maxDrones,
+    maxDrones,
+    cycleProgress: 0,
+    orePerCycle,
+    salvagePerCycle,
+    totalExtractedOre: prevTotalOre,
+    totalExtractedSalvage: prevTotalSalvage,
+  };
+}
+
 function computeActiveAlerts(s: GameStateSnapshot): CarrierAlert[] {
   const alerts: CarrierAlert[] = [];
   if (s.runPhase === 'destroying' || s.runPhase === 'lost') {
     alerts.push({ id: 'vessel-lost', label: 'CRITICAL STRUCTURAL COLLAPSE', severity: 'critical' });
     return alerts;
+  }
+
+  if (s.capitalTelegraph && s.capitalTelegraph.phase === 'charging') {
+    alerts.push({
+      id: 'capital-maingun',
+      label: `MAIN GUN LOCK — ${s.capitalTelegraph.chargeRemaining.toFixed(1)}s`,
+      severity: 'critical',
+    });
+  } else if (s.capitalTelegraph && s.capitalTelegraph.phase === 'firing') {
+    alerts.push({
+      id: 'capital-maingun-fire',
+      label: 'SPINAL MAIN GUN IMPACT!',
+      severity: 'critical',
+    });
+  }
+
+  if (s.combatGraceRemaining > 0.05) {
+    alerts.push({
+      id: 'combat-grace',
+      label: `AEGIS DEPLOYMENT BUFFER (${s.combatGraceRemaining.toFixed(1)}s)`,
+      severity: 'info',
+    });
   }
 
   const hullRatio = s.carrierMaxHull > 0 ? s.carrierHull / s.carrierMaxHull : 0;
@@ -110,21 +216,29 @@ function computeActiveAlerts(s: GameStateSnapshot): CarrierAlert[] {
     alerts.push({
       id: 'hostiles',
       label: `HOSTILE CONTACT (${s.activeRaiders})`,
-      severity: s.currentSector.type === 'lawless' ? 'critical' : 'warning',
+      severity: s.currentSector.type === 'lawless' || s.capitalTelegraph ? 'critical' : 'warning',
     });
   }
 
-  const capCount = countByStatus(s.fighterPool, 'cap');
-  if (capCount === 0) {
-    alerts.push({ id: 'no-cap', label: 'ZERO CAP ESCORTS ON DECK', severity: 'warning' });
-  } else if (capCount <= 2 && s.activeRaiders > 0) {
+  const airborneCount = countActiveInSpaceFighters(s.fighterPool);
+  if (airborneCount === 0 && s.activeRaiders > 0) {
+    alerts.push({ id: 'no-cap', label: 'ZERO ESCORTS AIRBORNE — SCRAMBLE WING', severity: 'warning' });
+  } else if (airborneCount <= 1 && s.activeRaiders > 0) {
     alerts.push({ id: 'low-cap', label: 'LOW CAP PERIMETER SCREEN', severity: 'warning' });
   }
 
+  if (s.miningOps.active && !s.sublightTransit && !s.isDocked) {
+    alerts.push({
+      id: 'mining-ops',
+      label: `MINING DRONES ACTIVE (${s.miningOps.activeDrones})`,
+      severity: 'info',
+    });
+  }
+
   if (s.isDocked) {
-    alerts.push({ id: 'docked', label: 'DOCKED — SAFE-HARBOR SERVICES', severity: 'info' });
+    alerts.push({ id: 'docked', label: 'DOCKED — FRIENDLY STATION SERVICES', severity: 'info' });
   } else if (s.canDockAtStation) {
-    alerts.push({ id: 'dock-ready', label: 'SAFE-HARBOR DOCK AVAILABLE', severity: 'info' });
+    alerts.push({ id: 'dock-ready', label: 'FRIENDLY STATION DOCK AVAILABLE [5]', severity: 'info' });
   }
 
   return alerts;
@@ -133,14 +247,18 @@ function computeActiveAlerts(s: GameStateSnapshot): CarrierAlert[] {
 export class GameStore {
   private readonly galaxy: GalaxyGraph;
   private state: GameStateSnapshot;
+  private readonly clearedWaypointIds = new Set<string>();
 
   private readonly stateListeners = new Set<StateListener>();
   private readonly spawnWaveHandlers = new Set<ActionHandler>();
+  private readonly spawnCapitalHandlers = new Set<ActionHandler>();
   private readonly warpRequestHandlers = new Set<WarpRequestHandler>();
+  private readonly waypointArrivedHandlers = new Set<WaypointArrivedHandler>();
   private readonly flightOpsVisualHandlers = new Set<FlightOpsVisualHandler>();
   private readonly combatDropHandlers = new Set<CombatDropHandler>();
   private readonly carrierDamageHandlers = new Set<CarrierDamageHandler>();
   private readonly loadoutChangedHandlers = new Set<LoadoutChangedHandler>();
+  private readonly upgradesChangedHandlers = new Set<UpgradesChangedHandler>();
   private readonly runResetHandlers = new Set<ActionHandler>();
   private readonly stationRefitHandlers = new Set<ActionHandler>();
   private readonly stationDockHandlers = new Set<ActionHandler>();
@@ -156,6 +274,7 @@ export class GameStore {
   private autoSaveTimer = 0;
   private saveDirty = false;
   private lastDamageAttacker = 'Hostile syndicate fire';
+  private miningCycleElapsed = 0;
   private readonly onBeforeUnload: () => void;
 
   constructor(galaxy: GalaxyGraph = createGalaxyGraph()) {
@@ -164,7 +283,7 @@ export class GameStore {
 
     this.onBeforeUnload = () => {
       if (this.state.runPhase === 'active') {
-        saveRunState(this.state);
+        saveRunState(this.state, Array.from(this.clearedWaypointIds));
       }
     };
     window.addEventListener('beforeunload', this.onBeforeUnload);
@@ -175,11 +294,32 @@ export class GameStore {
       this.galaxy.nodeMap.get(this.galaxy.startingSectorId) ?? this.galaxy.nodes[0];
     const saved = attemptHydrate ? loadRunState() : null;
 
+    this.clearedWaypointIds.clear();
+    if (saved?.clearedWaypointIds) {
+      for (const id of saved.clearedWaypointIds) {
+        this.clearedWaypointIds.add(id);
+      }
+    }
+
     const currentSector =
       (saved ? this.galaxy.nodeMap.get(saved.currentSectorId) : null) ?? defaultSector;
     const upgrades: CarrierUpgrades = saved
-      ? { ...saved.upgrades }
-      : { shieldArrayLevel: 0, hullPlatingLevel: 0, fighterBayLevel: 0 };
+      ? {
+          shieldArrayLevel: saved.upgrades.shieldArrayLevel ?? 0,
+          hullPlatingLevel: saved.upgrades.hullPlatingLevel ?? 0,
+          fighterBayLevel: saved.upgrades.fighterBayLevel ?? 0,
+          turretCalibrationLevel: saved.upgrades.turretCalibrationLevel ?? 0,
+          thrusterDriveLevel: saved.upgrades.thrusterDriveLevel ?? 0,
+          miningBayLevel: saved.upgrades.miningBayLevel ?? 0,
+        }
+      : {
+          shieldArrayLevel: 0,
+          hullPlatingLevel: 0,
+          fighterBayLevel: 0,
+          turretCalibrationLevel: 0,
+          thrusterDriveLevel: 0,
+          miningBayLevel: 0,
+        };
     const hardpoints: CarrierHardpointLoadout = saved
       ? { ...saved.hardpoints }
       : { ...DEFAULT_HARDPOINT_LOADOUT };
@@ -191,7 +331,7 @@ export class GameStore {
       ? saved.fighterPool.map((f) => ({ ...f }))
       : createInitialFighterPool(maxFighters);
     const totalOwned = fighterPool.filter((f) => f.status !== 'destroyed').length;
-    const capCount = countByStatus(fighterPool, 'cap');
+    const activeInSpace = countActiveInSpaceFighters(fighterPool);
 
     const utilityDrones = saved ? saved.utilityDrones : 0;
     const miningSkiffs = saved ? saved.miningSkiffs : 0;
@@ -200,8 +340,21 @@ export class GameStore {
     const carrierShield = saved ? saved.carrierShield : maxShield;
     const carrierHull = saved ? saved.carrierHull : maxHull;
 
+    const sectorWaypoints = generateSectorWaypoints(currentSector, this.clearedWaypointIds);
+    const savedWp = saved?.currentWaypointId
+      ? sectorWaypoints.find((w) => w.id === saved.currentWaypointId)
+      : undefined;
+    const startWp = savedWp ?? getDefaultStartingWaypoint(currentSector, sectorWaypoints);
+
+    const strikeCount = fighterPool.filter((f) => f.status === 'strike').length;
+    const miningOps = createMiningOpsState(startWp, upgrades, miningSkiffs, strikeCount);
+
     const runStats: RunStats = saved
-      ? { ...saved.runStats, visitedSectorIds: [...saved.runStats.visitedSectorIds] }
+      ? {
+          ...saved.runStats,
+          capitalShipsDestroyed: saved.runStats.capitalShipsDestroyed ?? 0,
+          visitedSectorIds: [...saved.runStats.visitedSectorIds],
+        }
       : {
           sectorsTraversed: 0,
           visitedSectorIds: [currentSector.id],
@@ -209,6 +362,7 @@ export class GameStore {
           totalOreHauled: 0,
           totalCreditsEarned: 0,
           enemiesNeutralized: 0,
+          capitalShipsDestroyed: 0,
           fightersLost: 0,
           timeSurvivedSeconds: 0,
           causeOfDestruction: null,
@@ -221,8 +375,9 @@ export class GameStore {
       autoSpawnRaiders: saved ? saved.autoSpawnRaiders : true,
       turretAutoFire: saved ? saved.turretAutoFire : true,
       hologramRange: saved ? saved.hologramRange : WORLD_CONFIG.holoRangeDefault,
+      holoViewMode: 'sector',
       sectorName: currentSector.name,
-      carrierStatus: 'Holding Station',
+      carrierStatus: `Orbiting ${startWp.name}`,
       currentSector,
       destinationSector: null,
       selectedSectorId: currentSector.id,
@@ -234,10 +389,30 @@ export class GameStore {
       navigatorBanner: null,
       warpBlockedMessage: null,
 
+      // Phase 5: 2D Sector Plane & Waypoints
+      sectorWaypoints,
+      currentWaypointId: startWp.id,
+      selectedWaypointId: startWp.id,
+      hoveredWaypointId: null,
+      carrierPlanePos: { x: startWp.x, z: startWp.z },
+      sublightTransit: null,
+      miningOps,
+
+      // Phase 5: Capital Threat, Turret Deployment & Grace Window
+      capitalTelegraph: null,
+      focusFireCapital: false,
+      turretDeployProgress: 0,
+      turretsExtended: false,
+      combatGraceRemaining: 0,
+      combatGraceDuration: CARRIER_DEFENSE_CONFIG.combatGraceWindowSec,
+      evasiveBurnRemaining: 0,
+      evasiveBurnCooldown: 0,
+      quartersTerminalOpen: false,
+
       // Milestone 3
-      credits: saved ? saved.credits : 250,
-      ore: saved ? saved.ore : 60,
-      salvage: saved ? saved.salvage : 80,
+      credits: saved ? saved.credits : 320,
+      ore: saved ? saved.ore : 85,
+      salvage: saved ? saved.salvage : 110,
       maxFighters,
       totalFighters: totalOwned,
       fighterPool,
@@ -264,7 +439,7 @@ export class GameStore {
       destructionProgress: 0,
 
       isDocked: false,
-      canDockAtStation: currentSector.type === 'civilized',
+      canDockAtStation: startWp.hasFriendlyStation,
       hardpoints,
       upgrades,
       utilityDrones,
@@ -274,7 +449,7 @@ export class GameStore {
       activeAlerts: [],
       runStats,
 
-      activeFighters: capCount,
+      activeFighters: activeInSpace,
       activeRaiders: 0,
       raidersDestroyed: saved ? saved.raidersDestroyed : 0,
       waveCount: saved ? saved.waveCount : 0,
@@ -292,6 +467,10 @@ export class GameStore {
     return this.galaxy.nodeMap.get(sectorId);
   }
 
+  public getCurrentWaypoint(): SectorWaypoint | undefined {
+    return this.state.sectorWaypoints.find((w) => w.id === this.state.currentWaypointId);
+  }
+
   public isAdjacentToCurrent(sectorId: string): boolean {
     return areSectorsConnected(this.state.currentSector, sectorId);
   }
@@ -307,14 +486,16 @@ export class GameStore {
   }
 
   private emit(persistNow = false): void {
+    const curWp = this.getCurrentWaypoint();
     this.state.canDockAtStation =
       this.state.runPhase === 'active' &&
       this.state.travelState === 'idle' &&
-      this.state.currentSector.type === 'civilized';
+      !this.state.sublightTransit &&
+      Boolean(curWp?.hasFriendlyStation);
     this.state.activeAlerts = computeActiveAlerts(this.state);
 
     if (persistNow) {
-      saveRunState(this.state);
+      saveRunState(this.state, Array.from(this.clearedWaypointIds));
       this.saveDirty = false;
       this.autoSaveTimer = 0;
     }
@@ -343,20 +524,29 @@ export class GameStore {
       this.dockAtStation();
       return;
     }
+    if (preset === 'quarters') {
+      this.openCaptainsQuarters(true);
+      return;
+    }
     if (
       this.state.cameraPreset === preset &&
       !this.state.isDocked &&
+      !this.state.quartersTerminalOpen &&
       preset !== 'navigator' &&
       preset !== 'flightCommander'
     ) {
       return;
     }
+    const curWp = this.getCurrentWaypoint();
     this.state = {
       ...this.state,
       isDocked: false,
+      quartersTerminalOpen: false,
       carrierStatus:
         this.state.isDocked && this.state.travelState === 'idle'
-          ? 'Holding Station'
+          ? curWp
+            ? `Orbiting ${curWp.name}`
+            : 'Holding Station'
           : this.state.carrierStatus,
       cameraPreset: preset,
       activeCrewPanel:
@@ -366,14 +556,39 @@ export class GameStore {
     this.emit();
   }
 
-  public openCrewPanel(station: CrewStationId): void {
+  public openCaptainsQuarters(openTerminal = true): void {
     if (this.state.runPhase !== 'active') return;
     this.state = {
       ...this.state,
       isDocked: false,
+      activeCrewPanel: null,
+      cameraPreset: 'quarters',
+      quartersTerminalOpen: openTerminal,
+    };
+    this.emit();
+  }
+
+  public setQuartersTerminalOpen(open: boolean): void {
+    if (this.state.quartersTerminalOpen === open) return;
+    this.state = {
+      ...this.state,
+      quartersTerminalOpen: open,
+    };
+    this.emit();
+  }
+
+  public openCrewPanel(station: CrewStationId): void {
+    if (this.state.runPhase !== 'active') return;
+    const curWp = this.getCurrentWaypoint();
+    this.state = {
+      ...this.state,
+      isDocked: false,
+      quartersTerminalOpen: false,
       carrierStatus:
         this.state.isDocked && this.state.travelState === 'idle'
-          ? 'Holding Station'
+          ? curWp
+            ? `Orbiting ${curWp.name}`
+            : 'Holding Station'
           : this.state.carrierStatus,
       cameraPreset: station,
       activeCrewPanel: station,
@@ -389,6 +604,16 @@ export class GameStore {
   public closeCrewPanel(): void {
     if (this.state.isDocked) {
       this.undockFromStation();
+      return;
+    }
+    if (this.state.cameraPreset === 'quarters') {
+      if (this.state.quartersTerminalOpen) {
+        this.state = { ...this.state, quartersTerminalOpen: false };
+        this.emit();
+        return;
+      }
+      this.state = { ...this.state, cameraPreset: 'bridge', activeCrewPanel: null };
+      this.emit();
       return;
     }
     if (!this.state.activeCrewPanel && this.state.cameraPreset === 'bridge') return;
@@ -437,6 +662,12 @@ export class GameStore {
     this.emit();
   }
 
+  public setHoloViewMode(mode: HoloViewMode): void {
+    if (this.state.holoViewMode === mode) return;
+    this.state = { ...this.state, holoViewMode: mode };
+    this.emit();
+  }
+
   public selectSector(sectorId: string | null): void {
     if (this.state.selectedSectorId === sectorId) return;
     this.state = {
@@ -447,13 +678,413 @@ export class GameStore {
     this.emit();
   }
 
-  // --- Safe-Harbor Station Docking & Refit Services (Milestone 4) ---
+  // --- Phase 5: 2D Sector Plane Waypoint Selection & Sub-Light Maneuvering ---
 
-  public dockAtStation(): boolean {
+  public selectWaypoint(waypointId: string | null): void {
+    if (this.state.selectedWaypointId === waypointId) return;
+    this.state = { ...this.state, selectedWaypointId: waypointId };
+    this.emit();
+  }
+
+  public setHoveredWaypoint(waypointId: string | null): void {
+    if (this.state.hoveredWaypointId === waypointId) return;
+    this.state = { ...this.state, hoveredWaypointId: waypointId };
+    this.emit();
+  }
+
+  public initiateWaypointTransit(targetWaypointId: string): boolean {
     if (
       this.state.runPhase !== 'active' ||
       this.state.travelState !== 'idle' ||
-      this.state.currentSector.type !== 'civilized'
+      this.state.isDocked ||
+      this.state.sublightTransit !== null
+    ) {
+      return false;
+    }
+
+    const target = this.state.sectorWaypoints.find((w) => w.id === targetWaypointId);
+    if (!target || target.id === this.state.currentWaypointId) return false;
+
+    const fromPos = this.state.carrierPlanePos;
+    const dist = computeWaypointDistance(fromPos, target);
+    const duration = computeSublightDuration(dist, this.state.upgrades.thrusterDriveLevel);
+
+    const transit: SublightTransitState = {
+      fromWaypointId: this.state.currentWaypointId,
+      toWaypointId: target.id,
+      toWaypointName: target.name,
+      fromX: fromPos.x,
+      fromZ: fromPos.z,
+      toX: target.x,
+      toZ: target.z,
+      elapsed: 0,
+      duration,
+      progress: 0,
+    };
+
+    this.timedBannerRemaining = 4.5;
+    this.state = {
+      ...this.state,
+      selectedWaypointId: target.id,
+      sublightTransit: transit,
+      carrierStatus: `Sub-Light Maneuver — ${target.name}`,
+      capitalTelegraph: null,
+      miningOps: {
+        ...this.state.miningOps,
+        active: false,
+        activeDrones: 0,
+        cycleProgress: 0,
+      },
+      navigatorBanner: {
+        id: ++this.bannerSeq,
+        text: `HELM: MANEUVERING TO ${target.code} ${target.name.toUpperCase()} — ETA ${duration.toFixed(1)}s`,
+        tone: target.type === 'station_skirmish' ? 'amber' : 'cyan',
+        tag: 'NAV COMMS',
+      },
+    };
+    this.emit();
+    return true;
+  }
+
+  public onWaypointArrived(handler: WaypointArrivedHandler): () => void {
+    this.waypointArrivedHandlers.add(handler);
+    return () => this.waypointArrivedHandlers.delete(handler);
+  }
+
+  // --- Phase 5: Granular Per-Fighter Duty Control ---
+
+  public setFighterDuty(fighterId: string, duty: FighterDutyOrder): boolean {
+    if (this.state.runPhase !== 'active') return false;
+    const unit = this.state.fighterPool.find((f) => f.id === fighterId);
+    if (!unit) return false;
+    if (unit.status === 'deployed' || unit.status === 'damaged' || unit.status === 'destroyed') {
+      return false;
+    }
+    if (unit.status === duty) return false;
+
+    const prevStatus = unit.status;
+    const nextPool = this.state.fighterPool.map((f) =>
+      f.id === fighterId ? { ...f, status: duty } : f,
+    );
+    const activeInSpace = countActiveInSpaceFighters(nextPool);
+    const strikeCount = nextPool.filter((f) => f.status === 'strike').length;
+    const curWp = this.getCurrentWaypoint();
+
+    const dutyLabel =
+      duty === 'docked'
+        ? 'STOWING IN RESERVE BAY'
+        : duty === 'cap'
+          ? 'ESCORT DUTY (CAP)'
+          : 'STRIKE / OPS VECTOR';
+
+    this.timedBannerRemaining = 3.5;
+    this.state = {
+      ...this.state,
+      fighterPool: nextPool,
+      activeFighters: activeInSpace,
+      miningOps: createMiningOpsState(
+        curWp,
+        this.state.upgrades,
+        this.state.miningSkiffs,
+        strikeCount,
+        this.state.miningOps.totalExtractedOre,
+        this.state.miningOps.totalExtractedSalvage,
+      ),
+      navigatorBanner: {
+        id: ++this.bannerSeq,
+        text: `FLIGHT OPS: ${unit.callsign} ASSIGNED TO ${dutyLabel}`,
+        tone: duty === 'strike' ? 'amber' : 'cyan',
+        tag: 'FLIGHT COMMS',
+      },
+    };
+    this.saveDirty = true;
+    this.emit();
+
+    if (prevStatus === 'docked' && (duty === 'cap' || duty === 'strike')) {
+      this.emitFlightVisual({ kind: 'orderLaunch', fighterId, duty });
+    } else if ((prevStatus === 'cap' || prevStatus === 'strike') && duty === 'docked') {
+      this.emitFlightVisual({ kind: 'orderDock', fighterId });
+    } else if (
+      (prevStatus === 'cap' && duty === 'strike') ||
+      (prevStatus === 'strike' && duty === 'cap')
+    ) {
+      this.emitFlightVisual({ kind: 'orderDutySwitch', fighterId, duty });
+    }
+    return true;
+  }
+
+  public setAllFightersDuty(duty: FighterDutyOrder): number {
+    if (this.state.runPhase !== 'active') return 0;
+    const eligible = this.state.fighterPool.filter(
+      (f) => f.status === 'docked' || f.status === 'cap' || f.status === 'strike',
+    );
+    let changed = 0;
+    const visuals: FlightOpsVisualEvent[] = [];
+
+    const nextPool = this.state.fighterPool.map((f) => {
+      if (f.status !== 'docked' && f.status !== 'cap' && f.status !== 'strike') return f;
+      if (f.status === duty) return f;
+      changed++;
+      if (f.status === 'docked' && (duty === 'cap' || duty === 'strike')) {
+        visuals.push({ kind: 'orderLaunch', fighterId: f.id, duty });
+      } else if (duty === 'docked') {
+        visuals.push({ kind: 'orderDock', fighterId: f.id });
+      } else {
+        visuals.push({ kind: 'orderDutySwitch', fighterId: f.id, duty });
+      }
+      return { ...f, status: duty };
+    });
+
+    if (changed === 0 || eligible.length === 0) return 0;
+
+    const activeInSpace = countActiveInSpaceFighters(nextPool);
+    const strikeCount = nextPool.filter((f) => f.status === 'strike').length;
+    const curWp = this.getCurrentWaypoint();
+
+    const label =
+      duty === 'docked'
+        ? 'ALL AVAILABLE WINGS RECALLED TO RESERVE BAYS'
+        : duty === 'cap'
+          ? 'SCRAMBLING ALL AVAILABLE INTERCEPTORS TO ESCORT DUTY'
+          : 'ALL AVAILABLE WINGS ASSIGNED TO STRIKE / MISSION OPS';
+
+    this.timedBannerRemaining = 4.2;
+    this.state = {
+      ...this.state,
+      fighterPool: nextPool,
+      activeFighters: activeInSpace,
+      miningOps: createMiningOpsState(
+        curWp,
+        this.state.upgrades,
+        this.state.miningSkiffs,
+        strikeCount,
+        this.state.miningOps.totalExtractedOre,
+        this.state.miningOps.totalExtractedSalvage,
+      ),
+      navigatorBanner: {
+        id: ++this.bannerSeq,
+        text: `FLIGHT OPS: ${label} (${changed} CRAFT)`,
+        tone: duty === 'strike' ? 'amber' : 'cyan',
+        tag: 'FLIGHT COMMS',
+      },
+    };
+    this.saveDirty = true;
+    this.emit();
+    for (const ev of visuals) this.emitFlightVisual(ev);
+    return changed;
+  }
+
+  // --- Phase 5: Combat Grace Buffer, Turret Extension, Evasive Burn & Capital Telegraph ---
+
+  public triggerCombatGraceWindow(durationSec = CARRIER_DEFENSE_CONFIG.combatGraceWindowSec): void {
+    if (this.state.runPhase !== 'active') return;
+    if (this.state.combatGraceRemaining >= durationSec * 0.65) return;
+    this.state = {
+      ...this.state,
+      combatGraceRemaining: durationSec,
+      combatGraceDuration: durationSec,
+    };
+    this.emit();
+  }
+
+  public setTurretDeployState(progress: number, extended: boolean): void {
+    const clamped = Math.max(0, Math.min(1, progress));
+    if (
+      Math.abs(this.state.turretDeployProgress - clamped) < 0.04 &&
+      this.state.turretsExtended === extended
+    ) {
+      return;
+    }
+    this.state = {
+      ...this.state,
+      turretDeployProgress: clamped,
+      turretsExtended: extended,
+    };
+    this.emit();
+  }
+
+  public triggerEvasiveBurn(): boolean {
+    if (
+      this.state.runPhase !== 'active' ||
+      this.state.isDocked ||
+      this.state.travelState !== 'idle' ||
+      this.state.evasiveBurnCooldown > 0
+    ) {
+      return false;
+    }
+    const cd = Math.max(
+      7.5,
+      CARRIER_DEFENSE_CONFIG.evasiveBurnBaseCooldownSec -
+        this.state.upgrades.thrusterDriveLevel * 2.0,
+    );
+    this.timedBannerRemaining = 4.0;
+    this.state = {
+      ...this.state,
+      evasiveBurnRemaining: CARRIER_DEFENSE_CONFIG.evasiveBurnDurationSec,
+      evasiveBurnCooldown: cd,
+      warpShakeIntensity: Math.max(this.state.warpShakeIntensity, 0.35),
+      navigatorBanner: {
+        id: ++this.bannerSeq,
+        text: 'HELM: EVASIVE THRUSTER BURN ENGAGED — DEFLECTING INCOMING HEAVY FIRE',
+        tone: 'cyan',
+        tag: 'TACTICAL',
+      },
+    };
+    this.emit();
+    return true;
+  }
+
+  public toggleFocusFireCapital(): void {
+    const next = !this.state.focusFireCapital;
+    this.timedBannerRemaining = 3.5;
+    this.state = {
+      ...this.state,
+      focusFireCapital: next,
+      navigatorBanner: {
+        id: ++this.bannerSeq,
+        text: next
+          ? 'TACTICAL: ALL BATTERIES & STRIKE WINGS — FOCUS FIRE ON HOSTILE CAPITAL SHIP!'
+          : 'TACTICAL: BATTERIES RESUMING STANDARD TARGET DISTRIBUTION',
+        tone: next ? 'amber' : 'cyan',
+        tag: 'TACTICAL',
+      },
+    };
+    this.emit();
+  }
+
+  public setCapitalTelegraph(telegraph: CapitalTelegraphState | null): void {
+    const prev = this.state.capitalTelegraph;
+    if (!prev && !telegraph) return;
+    const phaseChanged = prev?.phase !== telegraph?.phase;
+    const shouldEmit =
+      phaseChanged ||
+      !prev ||
+      !telegraph ||
+      Math.abs(prev.chargeProgress - telegraph.chargeProgress) >= 0.05 ||
+      Math.abs(prev.hp - telegraph.hp) >= 20 ||
+      Math.abs(prev.shield - telegraph.shield) >= 20;
+
+    this.state = {
+      ...this.state,
+      capitalTelegraph: telegraph,
+      focusFireCapital: telegraph ? this.state.focusFireCapital : false,
+    };
+
+    if (phaseChanged && telegraph?.phase === 'charging') {
+      this.timedBannerRemaining = 4.5;
+      this.state = {
+        ...this.state,
+        navigatorBanner: {
+          id: ++this.bannerSeq,
+          text: `RED ALERT — ${telegraph.shipName.toUpperCase()} CHARGING SPINAL MAIN GUN! EVADE [E] OR FOCUS FIRE!`,
+          tone: 'red',
+          tag: 'RED ALERT',
+        },
+      };
+    }
+
+    if (shouldEmit) {
+      this.emit();
+    }
+  }
+
+  public awardCapitalBounty(
+    credits: number,
+    salvage: number,
+    ore: number,
+    worldPos: THREE.Vector3,
+    shipName: string,
+  ): void {
+    if (this.state.runPhase !== 'active') return;
+
+    const curWp = this.getCurrentWaypoint();
+    let nextWaypoints = this.state.sectorWaypoints;
+    let clearedSkirmish = false;
+
+    if (curWp && (curWp.type === 'station_skirmish' || curWp.hasCapitalThreat)) {
+      this.clearedWaypointIds.add(curWp.id);
+      clearedSkirmish = curWp.type === 'station_skirmish';
+      nextWaypoints = this.state.sectorWaypoints.map((w) =>
+        w.id === curWp.id
+          ? {
+              ...w,
+              cleared: true,
+              hasCapitalThreat: false,
+              hasFriendlyStation: w.type === 'station_skirmish' ? true : w.hasFriendlyStation,
+              description:
+                w.type === 'station_skirmish'
+                  ? 'Station liberated! Hostile capital ship destroyed — allied outpost docking bay is now open.'
+                  : 'Hostile capital threat neutralized in this patrol zone.',
+            }
+          : w,
+      );
+    }
+
+    this.timedBannerRemaining = 7.0;
+    this.state = {
+      ...this.state,
+      credits: this.state.credits + credits,
+      salvage: this.state.salvage + salvage,
+      ore: this.state.ore + ore,
+      sectorWaypoints: nextWaypoints,
+      capitalTelegraph: null,
+      focusFireCapital: false,
+      navigatorBanner: {
+        id: ++this.bannerSeq,
+        text: clearedSkirmish
+          ? `${shipName.toUpperCase()} DESTROYED! STATION SAVED (+${credits} CR, +${salvage} SLV, +${ore} ORE) — DOCK [5] AVAILABLE`
+          : `${shipName.toUpperCase()} NEUTRALIZED — CAPITAL BOUNTY (+${credits} CR, +${salvage} SLV, +${ore} ORE)`,
+        tone: 'cyan',
+        tag: 'TACTICAL',
+      },
+      runStats: {
+        ...this.state.runStats,
+        totalCreditsEarned: this.state.runStats.totalCreditsEarned + credits,
+        totalSalvageHauled: this.state.runStats.totalSalvageHauled + salvage,
+        totalOreHauled: this.state.runStats.totalOreHauled + ore,
+        enemiesNeutralized: this.state.runStats.enemiesNeutralized + 1,
+        capitalShipsDestroyed: this.state.runStats.capitalShipsDestroyed + 1,
+      },
+    };
+    this.saveDirty = true;
+    this.emit(true);
+
+    const dropEvent: CombatDropEvent = {
+      id: ++this.dropSeq,
+      salvage,
+      ore,
+      credits,
+      label: `CAPITAL BOUNTY +${credits} CR • +${salvage} SLV`,
+      worldPos: worldPos.clone(),
+    };
+    for (const h of this.combatDropHandlers) h(dropEvent);
+  }
+
+  public onSpawnCapital(handler: ActionHandler): () => void {
+    this.spawnCapitalHandlers.add(handler);
+    return () => this.spawnCapitalHandlers.delete(handler);
+  }
+
+  public triggerSpawnCapitalShip(): void {
+    if (
+      this.state.runPhase !== 'active' ||
+      this.state.travelState !== 'idle' ||
+      this.state.isDocked
+    ) {
+      return;
+    }
+    for (const h of this.spawnCapitalHandlers) h();
+  }
+
+  // --- Friendly Station Docking & Refit Services (Milestone 4 + Phase 5 Waypoints) ---
+
+  public dockAtStation(): boolean {
+    const curWp = this.getCurrentWaypoint();
+    if (
+      this.state.runPhase !== 'active' ||
+      this.state.travelState !== 'idle' ||
+      this.state.sublightTransit !== null ||
+      !curWp?.hasFriendlyStation
     ) {
       return false;
     }
@@ -463,12 +1094,13 @@ export class GameStore {
     this.state = {
       ...this.state,
       isDocked: true,
+      quartersTerminalOpen: false,
       activeCrewPanel: null,
       cameraPreset: 'station',
-      carrierStatus: 'Docked — Safe-Harbor Drydock',
+      carrierStatus: `Docked — ${curWp.name}`,
       navigatorBanner: {
         id: ++this.bannerSeq,
-        text: `DOCKED AT ${this.state.currentSector.name.toUpperCase()} SAFE-HARBOR STATION — REFIT & REPAIR SERVICES ONLINE`,
+        text: `DOCKED AT ${curWp.name.toUpperCase()} — REPAIR, RESUPPLY & REFIT SERVICES ONLINE`,
         tone: 'cyan',
         tag: 'STATION COMMS',
       },
@@ -480,15 +1112,16 @@ export class GameStore {
 
   public undockFromStation(): void {
     if (!this.state.isDocked) return;
+    const curWp = this.getCurrentWaypoint();
     this.timedBannerRemaining = 3.5;
     this.state = {
       ...this.state,
       isDocked: false,
       cameraPreset: 'bridge',
-      carrierStatus: 'Holding Station',
+      carrierStatus: curWp ? `Orbiting ${curWp.name}` : 'Holding Station',
       navigatorBanner: {
         id: ++this.bannerSeq,
-        text: `UNDOCKED FROM ${this.state.currentSector.name.toUpperCase()} SAFE-HARBOR STATION — ALL HANDS STANDING BY`,
+        text: `UNDOCKED FROM ${(curWp?.name ?? this.state.currentSector.name).toUpperCase()} — ALL HANDS STANDING BY`,
         tone: 'cyan',
         tag: 'STATION COMMS',
       },
@@ -611,13 +1244,13 @@ export class GameStore {
         ? { ...f, status: 'cap' as const, repairRemaining: 0 }
         : f,
     );
-    const capCount = countByStatus(nextPool, 'cap');
+    const activeCount = countActiveInSpaceFighters(nextPool);
 
     this.state = {
       ...this.state,
       credits: this.state.credits - cost,
       fighterPool: nextPool,
-      activeFighters: capCount,
+      activeFighters: activeCount,
       navigatorBanner: {
         id: ++this.bannerSeq,
         text: `STATION HANGAR CREWS REPAIRED ${damaged.length} DAMAGED ESCORT${damaged.length === 1 ? '' : 'S'}`,
@@ -653,7 +1286,7 @@ export class GameStore {
         : f,
     );
     const totalOwned = nextPool.filter((f) => f.status !== 'destroyed').length;
-    const capCount = countByStatus(nextPool, 'cap');
+    const activeCount = countActiveInSpaceFighters(nextPool);
     const clearFab =
       this.state.fabricationJob?.fighterId === lostSlot.id ? null : this.state.fabricationJob;
 
@@ -665,16 +1298,16 @@ export class GameStore {
       ore: this.state.ore - cost.ore,
       fighterPool: nextPool,
       totalFighters: totalOwned,
-      activeFighters: capCount,
+      activeFighters: activeCount,
       fabricationJob: clearFab,
       navigatorBanner: {
         id: ++this.bannerSeq,
-        text: `REQUISITIONED REPLACEMENT INTERCEPTOR ${lostSlot.callsign} — LAUNCHING TO CAP`,
+        text: `REQUISITIONED REPLACEMENT INTERCEPTOR ${lostSlot.callsign} — LAUNCHING TO ESCORT`,
         tone: 'cyan',
         tag: 'STATION COMMS',
       },
     };
-    this.pushFlightLog(`Requisitioned ${lostSlot.callsign} at Safe-Harbor drydock.`, 'cyan');
+    this.pushFlightLog(`Requisitioned ${lostSlot.callsign} at Friendly Station drydock.`, 'cyan');
     this.emit(true);
     this.emitFlightVisual({
       kind: 'deckLaunch',
@@ -731,6 +1364,9 @@ export class GameStore {
     }
 
     const nextSkiffs = this.state.miningSkiffs + 1;
+    const curWp = this.getCurrentWaypoint();
+    const strikeCount = this.state.fighterPool.filter((f) => f.status === 'strike').length;
+
     this.timedBannerRemaining = 4.0;
     this.state = {
       ...this.state,
@@ -738,9 +1374,17 @@ export class GameStore {
       salvage: this.state.salvage - cost.salvage,
       ore: this.state.ore - cost.ore,
       miningSkiffs: nextSkiffs,
+      miningOps: createMiningOpsState(
+        curWp,
+        this.state.upgrades,
+        nextSkiffs,
+        strikeCount,
+        this.state.miningOps.totalExtractedOre,
+        this.state.miningOps.totalExtractedSalvage,
+      ),
       navigatorBanner: {
         id: ++this.bannerSeq,
-        text: `MINING SKIFF #${nextSkiffs} COMMISSIONED — +${Math.round(nextSkiffs * CARRIER_DEFENSE_CONFIG.miningSkiffYieldBonus * 100)}% DEPLOYMENT ORE & SALVAGE YIELD`,
+        text: `MINING SKIFF #${nextSkiffs} COMMISSIONED — +${Math.round(nextSkiffs * CARRIER_DEFENSE_CONFIG.miningSkiffYieldBonus * 100)}% ORE & SALVAGE YIELD`,
         tone: 'cyan',
         tag: 'STATION COMMS',
       },
@@ -790,15 +1434,29 @@ export class GameStore {
     return true;
   }
 
-  public purchaseCarrierUpgrade(kind: StationUpgradeKind): boolean {
-    if (!this.state.isDocked || this.state.runPhase !== 'active') return false;
+  /**
+   * Installs a persistent carrier subsystem upgrade from either the Captain's Quarters
+   * Upgrade Terminal (available anytime while active) or a Friendly Station Drydock.
+   */
+  public purchaseCarrierUpgrade(
+    kind: CarrierUpgradeKind,
+    source: 'quarters' | 'station' = 'station',
+  ): boolean {
+    if (this.state.runPhase !== 'active') return false;
+    if (source === 'station' && !this.state.isDocked) return false;
 
     const currentLevel =
       kind === 'shieldArray'
         ? this.state.upgrades.shieldArrayLevel
         : kind === 'hullPlating'
           ? this.state.upgrades.hullPlatingLevel
-          : this.state.upgrades.fighterBayLevel;
+          : kind === 'fighterBay'
+            ? this.state.upgrades.fighterBayLevel
+            : kind === 'turretCalibration'
+              ? this.state.upgrades.turretCalibrationLevel
+              : kind === 'thrusterDrive'
+                ? this.state.upgrades.thrusterDriveLevel
+                : this.state.upgrades.miningBayLevel;
 
     const costTable = STATION_REFIT_CONFIG.upgradeCosts[kind];
     if (currentLevel >= costTable.length) return false;
@@ -832,7 +1490,7 @@ export class GameStore {
       nextMaxHull += CARRIER_DEFENSE_CONFIG.hullPlatingHullBonus;
       nextHull = Math.min(nextMaxHull, nextHull + CARRIER_DEFENSE_CONFIG.hullPlatingHullBonus);
       bannerText = `REACTIVE HULL PLATING MK.${nextUpgrades.hullPlatingLevel} INSTALLED (+${CARRIER_DEFENSE_CONFIG.hullPlatingHullBonus} MAX HULL)`;
-    } else {
+    } else if (kind === 'fighterBay') {
       nextUpgrades.fighterBayLevel = currentLevel + 1;
       const added = CARRIER_DEFENSE_CONFIG.fighterBaySlotsPerLevel;
       const prevLen = nextPool.length;
@@ -842,7 +1500,7 @@ export class GameStore {
         const unit: FighterUnit = {
           id: `fighter-${num}`,
           callsign: `VIPER-${num}`,
-          status: 'cap',
+          status: 'docked',
           deploymentId: null,
           repairRemaining: 0,
           repairDuration: HANGAR_REPAIR_DURATION_SEC,
@@ -850,11 +1508,26 @@ export class GameStore {
         nextPool.push(unit);
         launchedFighterIds.push(unit.id);
       }
-      bannerText = `EXPANDED FIGHTER BAYS MK.${nextUpgrades.fighterBayLevel} ONLINE — WING CAPACITY INCREASED TO ${nextMaxFighters}`;
+      bannerText = `EXPANDED FIGHTER BAYS MK.${nextUpgrades.fighterBayLevel} ONLINE — WING CAPACITY ${nextMaxFighters} (NEW CRAFT READY IN BAYS)`;
+    } else if (kind === 'turretCalibration') {
+      nextUpgrades.turretCalibrationLevel = currentLevel + 1;
+      const bonusPct = Math.round(
+        nextUpgrades.turretCalibrationLevel * CARRIER_DEFENSE_CONFIG.turretDamageBonusPerLevel * 100,
+      );
+      bannerText = `POINT-DEFENSE & TURRET CALIBRATION MK.${nextUpgrades.turretCalibrationLevel} ONLINE (+${bonusPct}% WEAPON OUTPUT & TRACKING)`;
+    } else if (kind === 'thrusterDrive') {
+      nextUpgrades.thrusterDriveLevel = currentLevel + 1;
+      bannerText = `MANEUVERING THRUSTER DRIVE MK.${nextUpgrades.thrusterDriveLevel} INSTALLED — FASTER SECTOR TRANSIT & EVASIVE BURN`;
+    } else {
+      nextUpgrades.miningBayLevel = currentLevel + 1;
+      const drones = computeMaxMiningDrones(nextUpgrades);
+      bannerText = `AUTOMATED MINING BAY MK.${nextUpgrades.miningBayLevel} ONLINE — ${drones} MINING DRONES & +${nextUpgrades.miningBayLevel * 32}% EXTRACTION`;
     }
 
     const totalOwned = nextPool.filter((f) => f.status !== 'destroyed').length;
-    const capCount = countByStatus(nextPool, 'cap');
+    const activeCount = countActiveInSpaceFighters(nextPool);
+    const strikeCount = nextPool.filter((f) => f.status === 'strike').length;
+    const curWp = this.getCurrentWaypoint();
 
     this.timedBannerRemaining = 5.0;
     this.state = {
@@ -871,38 +1544,70 @@ export class GameStore {
       carrierHull: nextHull,
       maxFighters: nextMaxFighters,
       totalFighters: totalOwned,
-      activeFighters: capCount,
+      activeFighters: activeCount,
       fighterPool: nextPool,
+      miningOps: createMiningOpsState(
+        curWp,
+        nextUpgrades,
+        this.state.miningSkiffs,
+        strikeCount,
+        this.state.miningOps.totalExtractedOre,
+        this.state.miningOps.totalExtractedSalvage,
+      ),
       navigatorBanner: {
         id: ++this.bannerSeq,
         text: bannerText,
         tone: 'cyan',
-        tag: 'STATION COMMS',
+        tag: source === 'quarters' ? 'QUARTERS' : 'STATION COMMS',
       },
     };
     this.emit(true);
-    for (const id of launchedFighterIds) {
-      this.emitFlightVisual({ kind: 'deckLaunch', fighterId: id, reason: 'requisitioned' });
-    }
+    for (const h of this.upgradesChangedHandlers) h(nextUpgrades);
     for (const h of this.stationRefitHandlers) h();
+    // Note: expanded bay fighters start safely docked in bays so player can scramble them on demand
+    void launchedFighterIds;
     return true;
   }
 
-  // --- Carrier Combat Damage, Shield Regen & Permadeath Loop (Milestone 4) ---
+  public onUpgradesChanged(handler: UpgradesChangedHandler): () => void {
+    this.upgradesChangedHandlers.add(handler);
+    return () => this.upgradesChangedHandlers.delete(handler);
+  }
+
+  // --- Carrier Combat Damage, Grace Buffer, Evasive Burn, Shield Regen & Permadeath ---
 
   public applyCarrierDamage(
-    amount: number,
+    rawAmount: number,
     attacker = 'Hostile Raider',
     hitPos?: THREE.Vector3,
+    isCapitalMainGun = false,
   ): void {
     if (
-      amount <= 0 ||
+      rawAmount <= 0 ||
       this.state.runPhase !== 'active' ||
       this.state.isDocked ||
       this.state.travelState === 'warping'
     ) {
       return;
     }
+
+    // Apply Safety Grace Window Aegis Buffer & Evasive Burn damage mitigation!
+    let amount = rawAmount;
+    let mitigated = false;
+    if (this.state.combatGraceRemaining > 0) {
+      amount *= 1 - CARRIER_DEFENSE_CONFIG.combatGraceDamageMitigation;
+      mitigated = true;
+    }
+    if (this.state.evasiveBurnRemaining > 0) {
+      const evadeMit = Math.min(
+        0.82,
+        CARRIER_DEFENSE_CONFIG.evasiveBurnMitigationBase +
+          this.state.upgrades.thrusterDriveLevel * 0.06,
+      );
+      amount *= 1 - evadeMit;
+      mitigated = true;
+    }
+    amount = Math.max(1, Math.round(amount));
 
     const prevShield = this.state.carrierShield;
     let nextShield = prevShield;
@@ -944,18 +1649,44 @@ export class GameStore {
         tone: 'red',
         tag: 'RED ALERT',
       };
+    } else if (isCapitalMainGun) {
+      this.timedBannerRemaining = 5.0;
+      nextBanner = {
+        id: ++this.bannerSeq,
+        text: mitigated
+          ? `SPINAL MAIN GUN DEFLECTED — EVASIVE MANEUVER MITIGATED IMPACT (-${amount} DMG)`
+          : `DIRECT SPINAL MAIN GUN IMPACT FROM ${attacker.toUpperCase()} (-${amount} DMG)!`,
+        tone: mitigated ? 'amber' : 'red',
+        tag: mitigated ? 'TACTICAL' : 'RED ALERT',
+      };
     } else if (hullDamage > 0 && nextHull / this.state.carrierMaxHull <= 0.25) {
       this.timedBannerRemaining = 5.0;
       nextBanner = {
         id: ++this.bannerSeq,
-        text: `CRITICAL HULL INTEGRITY (${Math.round((nextHull / this.state.carrierMaxHull) * 100)}%) — EVADE TO SAFE-HARBOR SECTOR IMMEDIATELY!`,
+        text: `CRITICAL HULL INTEGRITY (${Math.round((nextHull / this.state.carrierMaxHull) * 100)}%) — ROUTE TO FRIENDLY STATION IMMEDIATELY!`,
         tone: 'red',
         tag: 'ENGINEERING',
       };
     }
 
-    const shakeBoost = destroyed ? 1.4 : hullDamage > 0 ? 0.65 : 0.22;
-    const flickerBoost = destroyed ? 1.0 : hullDamage > 0 ? 0.85 : shieldCollapsed ? 0.6 : 0.12;
+    const shakeBoost = destroyed
+      ? 1.4
+      : isCapitalMainGun
+        ? mitigated
+          ? 0.45
+          : 1.15
+        : hullDamage > 0
+          ? 0.65
+          : 0.22;
+    const flickerBoost = destroyed
+      ? 1.0
+      : isCapitalMainGun && !mitigated
+        ? 0.92
+        : hullDamage > 0
+          ? 0.85
+          : shieldCollapsed
+            ? 0.6
+            : 0.12;
 
     const nextRunStats: RunStats = destroyed
       ? {
@@ -976,6 +1707,7 @@ export class GameStore {
       runPhase: destroyed ? 'destroying' : 'active',
       destructionProgress: destroyed ? 0.001 : 0,
       activeCrewPanel: destroyed ? null : this.state.activeCrewPanel,
+      quartersTerminalOpen: destroyed ? false : this.state.quartersTerminalOpen,
       cameraPreset: destroyed ? 'bridge' : this.state.cameraPreset,
       carrierStatus: destroyed ? 'CRITICAL FAILURE — VESSEL BREAKING UP' : this.state.carrierStatus,
       navigatorBanner: nextBanner,
@@ -983,7 +1715,6 @@ export class GameStore {
     };
 
     if (destroyed) {
-      // True permadeath: wipe local save immediately upon hull reaching 0%
       clearRunState();
     } else {
       this.saveDirty = true;
@@ -998,18 +1729,16 @@ export class GameStore {
       shieldCollapsed,
       destroyed,
       attacker,
+      mitigated,
     };
     for (const h of this.carrierDamageHandlers) {
       h(damageEv);
     }
   }
 
-  /**
-   * Resets all career run state cleanly after permadeath so the player returns
-   * to the initial bridge launch state with standard loadout.
-   */
   public resetCareerRun(): void {
     clearRunState();
+    this.clearedWaypointIds.clear();
     this.bannerSeq = 0;
     this.deploymentSeq = 0;
     this.logSeq = 0;
@@ -1019,6 +1748,7 @@ export class GameStore {
     this.timedBannerRemaining = 0;
     this.autoSaveTimer = 0;
     this.saveDirty = false;
+    this.miningCycleElapsed = 0;
     this.lastDamageAttacker = 'Hostile syndicate fire';
 
     this.state = this.buildInitialState(false);
@@ -1039,18 +1769,18 @@ export class GameStore {
     for (const handler of this.loadoutChangedHandlers) {
       handler({ ...this.state.hardpoints });
     }
+    for (const handler of this.upgradesChangedHandlers) {
+      handler({ ...this.state.upgrades });
+    }
     this.emit(true);
   }
 
-  /**
-   * Initiates a real-time warp transit to an adjacent sector if the drive is idle,
-   * undocked, and no fighter deployments are currently away.
-   */
   public initiateWarp(targetSectorId: string): boolean {
     if (
       this.state.runPhase !== 'active' ||
       this.state.travelState !== 'idle' ||
-      this.state.isDocked
+      this.state.isDocked ||
+      this.state.sublightTransit !== null
     ) {
       return false;
     }
@@ -1089,6 +1819,9 @@ export class GameStore {
       warpShakeIntensity: 0.2,
       warpBlockedMessage: null,
       activeCrewPanel: null,
+      quartersTerminalOpen: false,
+      capitalTelegraph: null,
+      focusFireCapital: false,
       cameraPreset: 'bridge',
       navigatorBanner: {
         id: ++this.bannerSeq,
@@ -1119,6 +1852,12 @@ export class GameStore {
     const sectorChanged = nextSector.id !== prevSectorId;
 
     let nextRunStats = this.state.runStats;
+    let nextWaypoints = this.state.sectorWaypoints;
+    let nextWaypointId = this.state.currentWaypointId;
+    let nextSelectedWpId = this.state.selectedWaypointId;
+    let nextPlanePos = this.state.carrierPlanePos;
+    let nextMiningOps = this.state.miningOps;
+
     if (sectorChanged) {
       const visited = this.state.runStats.visitedSectorIds.includes(nextSector.id)
         ? this.state.runStats.visitedSectorIds
@@ -1128,6 +1867,21 @@ export class GameStore {
         sectorsTraversed: this.state.runStats.sectorsTraversed + 1,
         visitedSectorIds: visited,
       };
+      nextWaypoints = generateSectorWaypoints(nextSector, this.clearedWaypointIds);
+      const defaultWp = getDefaultStartingWaypoint(nextSector, nextWaypoints);
+      nextWaypointId = defaultWp.id;
+      nextSelectedWpId = defaultWp.id;
+      nextPlanePos = { x: defaultWp.x, z: defaultWp.z };
+      const strikeCount = this.state.fighterPool.filter((f) => f.status === 'strike').length;
+      nextMiningOps = createMiningOpsState(
+        defaultWp,
+        this.state.upgrades,
+        this.state.miningSkiffs,
+        strikeCount,
+        this.state.miningOps.totalExtractedOre,
+        this.state.miningOps.totalExtractedSalvage,
+      );
+      this.miningCycleElapsed = 0;
     }
 
     this.state = {
@@ -1135,6 +1889,11 @@ export class GameStore {
       ...update,
       currentSector: nextSector,
       sectorName: nextSector.name,
+      sectorWaypoints: nextWaypoints,
+      currentWaypointId: nextWaypointId,
+      selectedWaypointId: nextSelectedWpId,
+      carrierPlanePos: nextPlanePos,
+      miningOps: nextMiningOps,
       availableContracts: sectorChanged
         ? generateSectorContracts(nextSector)
         : this.state.availableContracts,
@@ -1205,9 +1964,6 @@ export class GameStore {
     }
   }
 
-  /**
-   * Awards immediate salvage when hostile raiders are destroyed during live bridge defense.
-   */
   public awardCombatSalvage(salvageAmount: number, worldPos: THREE.Vector3): void {
     if (salvageAmount <= 0 || this.state.runPhase !== 'active') return;
     this.state = {
@@ -1233,7 +1989,8 @@ export class GameStore {
   }
 
   /**
-   * Launches an off-screen squadron deployment from available CAP fighters.
+   * Launches an off-screen squadron deployment from available fighters
+   * (prioritizes Strike -> Escort CAP -> Docked Reserve so granular duty works seamlessly).
    */
   public launchDeployment(contractId: string, fighterCount: number): boolean {
     if (
@@ -1247,16 +2004,19 @@ export class GameStore {
     const contract = this.state.availableContracts.find((c) => c.id === contractId);
     if (!contract) return false;
 
-    const capFighters = this.state.fighterPool.filter((f) => f.status === 'cap');
-    if (capFighters.length < count) return false;
+    const available = [
+      ...this.state.fighterPool.filter((f) => f.status === 'strike'),
+      ...this.state.fighterPool.filter((f) => f.status === 'cap'),
+      ...this.state.fighterPool.filter((f) => f.status === 'docked'),
+    ];
+    if (available.length < count) return false;
 
-    const assigned = capFighters.slice(0, count);
+    const assigned = available.slice(0, count);
     const assignedIds = assigned.map((f) => f.id);
     const assignedSet = new Set(assignedIds);
     const deploymentId = `dep-${++this.deploymentSeq}`;
     const projection = computeMissionProjection(contract, count);
 
-    // Mining skiffs boost ore & salvage yields on deployments!
     const skiffMul = 1 + this.state.miningSkiffs * CARRIER_DEFENSE_CONFIG.miningSkiffYieldBonus;
     const boostedRewards = {
       credits: projection.rewards.credits,
@@ -1289,7 +2049,7 @@ export class GameStore {
         : f,
     );
 
-    const nextCapCount = countByStatus(nextPool, 'cap');
+    const nextActiveCount = countActiveInSpaceFighters(nextPool);
 
     let nextContracts = this.state.availableContracts.filter((c) => c.id !== contractId);
     if (nextContracts.length < 2) {
@@ -1305,12 +2065,12 @@ export class GameStore {
     }
 
     this.timedBannerRemaining = 5.5;
-    const launchText = `FLIGHT OPS: ${count} ESCORT${count === 1 ? '' : 'S'} LAUNCHED ON ${contract.name.toUpperCase()} — ${nextCapCount} CAP REMAINING`;
+    const launchText = `FLIGHT OPS: ${count} INTERCEPTOR${count === 1 ? '' : 'S'} DISPATCHED ON ${contract.name.toUpperCase()} — ${nextActiveCount} AIRBORNE`;
 
     this.state = {
       ...this.state,
       fighterPool: nextPool,
-      activeFighters: nextCapCount,
+      activeFighters: nextActiveCount,
       availableContracts: nextContracts,
       activeDeployments: [...this.state.activeDeployments, newDeployment],
       activeCrewPanel: null,
@@ -1336,9 +2096,6 @@ export class GameStore {
     return true;
   }
 
-  /**
-   * Aborts an active deployment early, forfeiting loot and bringing fighters home in 8 seconds.
-   */
   public recallDeployment(deploymentId: string): boolean {
     if (this.state.runPhase !== 'active') return false;
     const dep = this.state.activeDeployments.find((d) => d.id === deploymentId);
@@ -1375,9 +2132,6 @@ export class GameStore {
     return true;
   }
 
-  /**
-   * Queues fabrication of a replacement escort interceptor when below max wing capacity.
-   */
   public startFabrication(): boolean {
     if (this.state.runPhase !== 'active') return false;
     if (this.state.fabricationJob) return false;
@@ -1416,14 +2170,9 @@ export class GameStore {
     return true;
   }
 
-  /**
-   * Advances real-time Flight Ops timers, carrier shield regeneration, damage cues,
-   * catastrophic destruction sequence, and debounced run auto-save.
-   */
   public tickFlightOperations(dt: number): void {
     this.simTime += dt;
 
-    // Catastrophic failure sequence progression (0 -> 1 over destructionSequenceSec)
     if (this.state.runPhase === 'destroying') {
       const nextProg = Math.min(
         1,
@@ -1462,11 +2211,19 @@ export class GameStore {
     let stateMutated = false;
     let urgentEmit = false;
     const pendingVisuals: FlightOpsVisualEvent[] = [];
+    let arrivedWaypoint: SectorWaypoint | null = null;
 
-    // 0. Carrier survival clock, impact shake/flicker decay, shield regen & drone micro-patch
+    // 0. Timers: survival clock, grace buffer, evasive burn, shake/flicker decay, shield regen
     const nextSurvived = this.state.runStats.timeSurvivedSeconds + dt;
+    const nextGrace = Math.max(0, this.state.combatGraceRemaining - dt);
+    const nextEvadeRem = Math.max(0, this.state.evasiveBurnRemaining - dt);
+    const nextEvadeCd = Math.max(0, this.state.evasiveBurnCooldown - dt);
     let nextShake = Math.max(0, this.state.hullImpactShake - dt * 1.65);
     let nextFlicker = Math.max(0, this.state.uiFlickerIntensity - dt * 1.4);
+    let nextWarpShake =
+      this.state.travelState === 'idle' && !this.state.sublightTransit
+        ? Math.max(0, this.state.warpShakeIntensity - dt * 1.1)
+        : this.state.warpShakeIntensity;
     let nextShield = this.state.carrierShield;
     let nextHull = this.state.carrierHull;
     let nextOutOfFire = this.state.shieldOutOfFireSeconds;
@@ -1474,7 +2231,13 @@ export class GameStore {
     let nextCollapsed = this.state.shieldsCollapsed;
     let bannerAfterRegen = this.state.navigatorBanner;
 
-    if (nextShake !== this.state.hullImpactShake || nextFlicker !== this.state.uiFlickerIntensity) {
+    if (
+      nextShake !== this.state.hullImpactShake ||
+      nextFlicker !== this.state.uiFlickerIntensity ||
+      nextGrace !== this.state.combatGraceRemaining ||
+      nextEvadeRem !== this.state.evasiveBurnRemaining ||
+      nextEvadeCd !== this.state.evasiveBurnCooldown
+    ) {
       stateMutated = true;
     }
 
@@ -1507,7 +2270,6 @@ export class GameStore {
         }
       }
 
-      // Utility drones perform slow emergency hull patching up to 40% floor when out of fire for 10+s
       if (
         this.state.utilityDrones > 0 &&
         nextOutOfFire >= 10 &&
@@ -1522,18 +2284,137 @@ export class GameStore {
       }
     }
 
+    // 0b. Sub-Light 2D Sector Plane Transit
+    let nextTransit = this.state.sublightTransit;
+    let nextPlanePos = this.state.carrierPlanePos;
+    let nextCurrentWpId = this.state.currentWaypointId;
+    let nextCarrierStatus = this.state.carrierStatus;
+    let nextMiningOps = this.state.miningOps;
+
+    if (nextTransit) {
+      stateMutated = true;
+      const elapsed = nextTransit.elapsed + dt;
+      const t = Math.min(1, elapsed / Math.max(0.1, nextTransit.duration));
+      const smooth = t * t * (3 - 2 * t);
+      nextPlanePos = {
+        x: nextTransit.fromX + (nextTransit.toX - nextTransit.fromX) * smooth,
+        z: nextTransit.fromZ + (nextTransit.toZ - nextTransit.fromZ) * smooth,
+      };
+      nextWarpShake = Math.sin(t * Math.PI) * 0.24;
+
+      if (t >= 1) {
+        const destWp = this.state.sectorWaypoints.find((w) => w.id === nextTransit!.toWaypointId);
+        nextTransit = null;
+        nextWarpShake = 0;
+        if (destWp) {
+          nextCurrentWpId = destWp.id;
+          nextPlanePos = { x: destWp.x, z: destWp.z };
+          nextCarrierStatus = `Orbiting ${destWp.name}`;
+          const strikeCount = this.state.fighterPool.filter((f) => f.status === 'strike').length;
+          nextMiningOps = createMiningOpsState(
+            destWp,
+            this.state.upgrades,
+            this.state.miningSkiffs,
+            strikeCount,
+            this.state.miningOps.totalExtractedOre,
+            this.state.miningOps.totalExtractedSalvage,
+          );
+          this.miningCycleElapsed = 0;
+          arrivedWaypoint = destWp;
+
+          this.timedBannerRemaining = 5.5;
+          bannerAfterRegen = {
+            id: ++this.bannerSeq,
+            text:
+              destWp.type === 'station_skirmish' && !destWp.cleared
+                ? `DROPPED INTO ${destWp.name.toUpperCase()} — HOSTILE CAPITAL CONTACT! AEGIS BUFFER ONLINE`
+                : destWp.type === 'asteroid_cluster'
+                  ? `ORBITING ${destWp.name.toUpperCase()} — AUTOMATED MINING DRONES DEPLOYING (${nextMiningOps.activeDrones})`
+                  : destWp.hasFriendlyStation
+                    ? `ARRIVED AT ${destWp.name.toUpperCase()} — FRIENDLY STATION DOCK [5] READY`
+                    : `ARRIVED AT ${destWp.name.toUpperCase()} — SENSORS ONLINE`,
+            tone:
+              destWp.type === 'station_skirmish' && !destWp.cleared
+                ? 'red'
+                : destWp.type === 'asteroid_cluster'
+                  ? 'amber'
+                  : 'cyan',
+            tag: destWp.type === 'station_skirmish' && !destWp.cleared ? 'RED ALERT' : 'NAV COMMS',
+          };
+          this.saveDirty = true;
+          urgentEmit = true;
+        }
+      } else {
+        nextTransit = {
+          ...nextTransit,
+          elapsed,
+          progress: t,
+        };
+        const rem = Math.max(0, nextTransit.duration - elapsed);
+        nextCarrierStatus = `Transit to ${nextTransit.toWaypointName} (${rem.toFixed(1)}s)`;
+      }
+    }
+
+    // 0c. Automated Mining Drones Extraction Tick (at Dense Asteroid Clusters & Salvage Fields)
+    let minedOre = 0;
+    let minedSalvage = 0;
+    if (
+      nextMiningOps.active &&
+      !nextTransit &&
+      !this.state.isDocked &&
+      this.state.travelState === 'idle'
+    ) {
+      stateMutated = true;
+      const cycleDur = Math.max(
+        3.5,
+        CARRIER_DEFENSE_CONFIG.miningCycleDurationSec - this.state.upgrades.miningBayLevel * 0.65,
+      );
+      this.miningCycleElapsed += dt;
+      if (this.miningCycleElapsed >= cycleDur) {
+        this.miningCycleElapsed -= cycleDur;
+        minedOre = nextMiningOps.orePerCycle;
+        minedSalvage = nextMiningOps.salvagePerCycle;
+        nextMiningOps = {
+          ...nextMiningOps,
+          cycleProgress: this.miningCycleElapsed / cycleDur,
+          totalExtractedOre: nextMiningOps.totalExtractedOre + minedOre,
+          totalExtractedSalvage: nextMiningOps.totalExtractedSalvage + minedSalvage,
+        };
+        this.saveDirty = true;
+        urgentEmit = true;
+      } else {
+        nextMiningOps = {
+          ...nextMiningOps,
+          cycleProgress: this.miningCycleElapsed / cycleDur,
+        };
+      }
+    }
+
     this.state = {
       ...this.state,
+      combatGraceRemaining: nextGrace,
+      evasiveBurnRemaining: nextEvadeRem,
+      evasiveBurnCooldown: nextEvadeCd,
       hullImpactShake: nextShake,
       uiFlickerIntensity: nextFlicker,
+      warpShakeIntensity: nextWarpShake,
       carrierShield: nextShield,
       carrierHull: nextHull,
       shieldOutOfFireSeconds: nextOutOfFire,
       shieldsRegenerating: nextRegen,
       shieldsCollapsed: nextCollapsed,
+      sublightTransit: nextTransit,
+      carrierPlanePos: nextPlanePos,
+      currentWaypointId: nextCurrentWpId,
+      carrierStatus: nextCarrierStatus,
+      miningOps: nextMiningOps,
+      ore: this.state.ore + minedOre,
+      salvage: this.state.salvage + minedSalvage,
       navigatorBanner: bannerAfterRegen,
       runStats: {
         ...this.state.runStats,
+        totalOreHauled: this.state.runStats.totalOreHauled + minedOre,
+        totalSalvageHauled: this.state.runStats.totalSalvageHauled + minedSalvage,
         timeSurvivedSeconds: nextSurvived,
       },
     };
@@ -1560,24 +2441,24 @@ export class GameStore {
             : f,
         );
         const totalOwned = nextPool.filter((f) => f.status !== 'destroyed').length;
-        const capCount = countByStatus(nextPool, 'cap');
+        const activeCount = countActiveInSpaceFighters(nextPool);
 
         this.timedBannerRemaining = 5.5;
         this.state = {
           ...this.state,
           fighterPool: nextPool,
           totalFighters: totalOwned,
-          activeFighters: capCount,
+          activeFighters: activeCount,
           fabricationJob: null,
           navigatorBanner: {
             id: ++this.bannerSeq,
-            text: `HANGAR OPS: ${job.callsign} FABRICATION COMPLETE — LAUNCHING TO CAP (${capCount} DEFENDING)`,
+            text: `HANGAR OPS: ${job.callsign} FABRICATION COMPLETE — LAUNCHING TO ESCORT (${activeCount} AIRBORNE)`,
             tone: 'cyan',
             tag: 'FLIGHT COMMS',
           },
         };
         this.pushFlightLog(
-          `${job.callsign} assembled and launched from hangar deck onto CAP.`,
+          `${job.callsign} assembled and launched from hangar deck onto Escort CAP.`,
           'cyan',
         );
         pendingVisuals.push({
@@ -1611,34 +2492,27 @@ export class GameStore {
         const nextRem = Math.max(0, f.repairRemaining - dt);
         if (nextRem <= 0) {
           repairedFighters.push(f);
-          return { ...f, status: 'cap' as const, repairRemaining: 0 };
+          return { ...f, status: 'docked' as const, repairRemaining: 0 };
         }
         return { ...f, repairRemaining: nextRem };
       });
 
       if (repairedFighters.length > 0) {
-        const capCount = countByStatus(nextPool, 'cap');
+        const activeCount = countActiveInSpaceFighters(nextPool);
         const names = repairedFighters.map((f) => f.callsign).join(', ');
         this.timedBannerRemaining = 5.0;
         this.state = {
           ...this.state,
           fighterPool: nextPool,
-          activeFighters: capCount,
+          activeFighters: activeCount,
           navigatorBanner: {
             id: ++this.bannerSeq,
-            text: `HANGAR OPS: ${names} REPAIRS COMPLETE — RETURNING TO CAP`,
+            text: `HANGAR OPS: ${names} REPAIRS COMPLETE — READY IN RESERVE BAY`,
             tone: 'cyan',
             tag: 'FLIGHT COMMS',
           },
         };
-        this.pushFlightLog(`${names} repaired and relaunched to CAP patrol.`, 'cyan');
-        for (const rf of repairedFighters) {
-          pendingVisuals.push({
-            kind: 'deckLaunch',
-            fighterId: rf.id,
-            reason: 'repaired',
-          });
-        }
+        this.pushFlightLog(`${names} repaired and stowed ready in hangar bay.`, 'cyan');
         this.saveDirty = true;
         urgentEmit = true;
       } else {
@@ -1692,7 +2566,7 @@ export class GameStore {
               ? { ...f, status: 'cap' as const, deploymentId: null }
               : f,
           );
-          const msg = `FLIGHT OPS: ${dep.name} recalled. Wing recovered intact onto CAP.`;
+          const msg = `FLIGHT OPS: ${dep.name} recalled. Wing recovered intact onto Escort CAP.`;
           latestBanner = {
             id: ++this.bannerSeq,
             text: msg,
@@ -1766,7 +2640,7 @@ export class GameStore {
         }
 
         const totalOwned = nextPool.filter((f) => f.status !== 'destroyed').length;
-        const capCount = countByStatus(nextPool, 'cap');
+        const activeCount = countActiveInSpaceFighters(nextPool);
 
         this.state = {
           ...this.state,
@@ -1775,7 +2649,7 @@ export class GameStore {
           salvage: nextSalvage,
           fighterPool: nextPool,
           totalFighters: totalOwned,
-          activeFighters: capCount,
+          activeFighters: activeCount,
           activeDeployments: remainingDeployments,
           warpBlockedMessage:
             remainingDeployments.length === 0 ? null : this.state.warpBlockedMessage,
@@ -1804,7 +2678,13 @@ export class GameStore {
       if (this.autoSaveTimer >= 3.5) {
         this.autoSaveTimer = 0;
         this.saveDirty = false;
-        saveRunState(this.state);
+        saveRunState(this.state, Array.from(this.clearedWaypointIds));
+      }
+    }
+
+    if (arrivedWaypoint) {
+      for (const h of this.waypointArrivedHandlers) {
+        h(arrivedWaypoint, this.state.currentSector);
       }
     }
 
@@ -1829,11 +2709,11 @@ export class GameStore {
     raidersDestroyed?: number;
     waveCount?: number;
   }): void {
-    const capCount = countByStatus(this.state.fighterPool, 'cap');
+    const activeCount = countActiveInSpaceFighters(this.state.fighterPool);
     const next = {
       ...this.state,
       ...stats,
-      activeFighters: capCount,
+      activeFighters: activeCount,
     };
     if (
       next.activeFighters === this.state.activeFighters &&

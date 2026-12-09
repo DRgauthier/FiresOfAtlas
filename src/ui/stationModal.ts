@@ -612,7 +612,10 @@ export function createStationModal(
     backdrop.classList.toggle('open', isOpen);
     if (!isOpen) return;
 
-    stationTitle.textContent = `${snap.currentSector.name.toUpperCase()} — SAFE-HARBOR STATION`;
+    const curWp = store.getCurrentWaypoint();
+    stationTitle.textContent = curWp
+      ? `${curWp.name.toUpperCase()} — FRIENDLY STATION`
+      : `${snap.currentSector.name.toUpperCase()} — SAFE-HARBOR STATION`;
     valCredits.textContent = String(snap.credits);
     valOre.textContent = String(snap.ore);
     valSalvage.textContent = String(snap.salvage);

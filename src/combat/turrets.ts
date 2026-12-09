@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CARRIER_TURRET_MOUNTS, PALETTE } from '../core/config';
+import { CARRIER_DEFENSE_CONFIG, CARRIER_TURRET_MOUNTS, PALETTE } from '../core/config';
 import type { GameStore } from '../core/state';
 import type { CarrierHardpointLoadout, TurretMountConfig, Updatable } from '../core/types';
 import { hasClearCarrierLineOfSight } from '../world/hullBounds';
@@ -9,6 +9,7 @@ import type { VfxSystem } from './vfx';
 export interface TurretSystem extends Updatable {
   group: THREE.Group;
   applyLoadout: (loadout: CarrierHardpointLoadout) => void;
+  getDeployProgress: () => number;
   dispose: () => void;
 }
 
@@ -20,6 +21,7 @@ interface TurretActor {
   barrels: THREE.Mesh[];
   currentYaw: number;
   currentPitch: number;
+  deployProgress: number; // 0 = retracted inside armored casemate, 1 = fully extended
   target: DamageableTarget | null;
 
   // Chaingun burst state
@@ -36,6 +38,8 @@ interface TurretActor {
   beamActiveTime: number;
   beamCooldown: number;
 }
+
+const RETRACT_DEPTH = 2.65;
 
 function disposeObjectGeometries(obj: THREE.Object3D, disposeMaterials = false): void {
   obj.traverse((child) => {
@@ -57,6 +61,7 @@ export function createTurretSystem(
   projectiles: ProjectileSystem,
   vfx: VfxSystem,
   getHostileTargets: () => DamageableTarget[],
+  onDeployProgress?: (progress: number) => void,
 ): TurretSystem {
   const group = new THREE.Group();
   group.name = 'CarrierTurrets';
@@ -95,6 +100,8 @@ export function createTurretSystem(
   });
 
   const turrets: TurretActor[] = [];
+  let standDownTimer = 0;
+  let lastAvgDeploy = 0;
 
   const clearTurrets = (): void => {
     for (const t of turrets) {
@@ -117,6 +124,7 @@ export function createTurretSystem(
 
       const yawPivot = new THREE.Group();
       yawPivot.position.copy(cfg.position);
+      yawPivot.position.y = cfg.position.y - RETRACT_DEPTH;
       yawPivot.rotation.y = cfg.baseYaw;
 
       const pitchPivot = new THREE.Group();
@@ -127,7 +135,6 @@ export function createTurretSystem(
       const muzzleOffsets: THREE.Vector3[] = [];
 
       if (cfg.weaponType === 'chaingun') {
-        // Heavy Point Defense Chaingun cupola
         const housing = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.35, 3.1), armorMid);
         housing.position.set(0, 0.65, 0.2);
         yawPivot.add(housing);
@@ -148,7 +155,6 @@ export function createTurretSystem(
           muzzleOffsets.push(new THREE.Vector3(side, 0.05, -4.75));
         }
       } else {
-        // Long-Range Beam Laser Battery
         const housing = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 2.05, 1.45, 6), armorMid);
         housing.position.set(0, 0.72, 0);
         yawPivot.add(housing);
@@ -180,7 +186,8 @@ export function createTurretSystem(
         muzzleOffsets,
         barrels,
         currentYaw: cfg.baseYaw,
-        currentPitch: 0.14,
+        currentPitch: 0.06,
+        deployProgress: 0,
         target: null,
         cooldown: 0.35 + Math.random() * 0.45,
         burstShotsLeft: 0,
@@ -261,7 +268,7 @@ export function createTurretSystem(
     turret: TurretActor,
     targetPos: THREE.Vector3,
   ): boolean => {
-    const maxRange = turret.config.weaponType === 'beam' ? 360 : 275;
+    const maxRange = turret.config.weaponType === 'beam' ? 420 : 320;
     tmpTurretOrigin.set(
       turret.config.position.x,
       turret.config.position.y + 1.0,
@@ -271,23 +278,20 @@ export function createTurretSystem(
     const dist = tmpDir.length();
     if (dist < MIN_TURRET_RANGE || dist > maxRange) return false;
 
-    // Never fire aft back toward the bridge superstructure
     const maxAllowedZ = Math.min(-24, turret.config.position.z + 24);
     if (targetPos.z > maxAllowedZ) return false;
 
-    // Never depress barrels below the dorsal deck plane into the hull
     const horizDist = Math.hypot(tmpDir.x, tmpDir.z);
     const pitch = Math.atan2(tmpDir.y, horizDist);
-    if (pitch < 0.05 || targetPos.y < turret.config.position.y + 2.5) return false;
+    if (pitch < 0.03 || targetPos.y < turret.config.position.y + 1.5) return false;
 
-    // Broadside arc discipline: allow cross-deck firing only for high overhead targets
-    if (turret.config.side === 'port' && targetPos.x > 6 && (targetPos.y < 11 || pitch < 0.24)) {
+    if (turret.config.side === 'port' && targetPos.x > 8 && (targetPos.y < 10 || pitch < 0.2)) {
       return false;
     }
     if (
       turret.config.side === 'starboard' &&
-      targetPos.x < -6 &&
-      (targetPos.y < 11 || pitch < 0.24)
+      targetPos.x < -8 &&
+      (targetPos.y < 10 || pitch < 0.2)
     ) {
       return false;
     }
@@ -298,6 +302,7 @@ export function createTurretSystem(
   const pickTarget = (
     turret: TurretActor,
     hostiles: DamageableTarget[],
+    focusCapital: boolean,
   ): DamageableTarget | null => {
     let best: DamageableTarget | null = null;
     let bestScore = Infinity;
@@ -313,7 +318,8 @@ export function createTurretSystem(
         (turret.config.side === 'starboard' && h.position.x >= -12)
           ? 0.72
           : 1.25;
-      const score = dist * sideBias;
+      const capitalPriority = focusCapital && h.id.startsWith('capital-') ? 0.28 : 1.0;
+      const score = dist * sideBias * capitalPriority;
       if (score < bestScore) {
         bestScore = score;
         best = h;
@@ -325,6 +331,7 @@ export function createTurretSystem(
   return {
     group,
     applyLoadout: buildTurrets,
+    getDeployProgress: () => lastAvgDeploy,
     dispose() {
       unsubLoadout();
       clearTurrets();
@@ -336,10 +343,30 @@ export function createTurretSystem(
     },
     update(dt: number, elapsed: number) {
       const snap = store.getSnapshot();
-      const inTransit = snap.travelState === 'spooling' || snap.travelState === 'warping';
+      const inTransit =
+        snap.travelState === 'spooling' ||
+        snap.travelState === 'warping' ||
+        snap.sublightTransit !== null;
       const offline = inTransit || snap.isDocked || snap.runPhase !== 'active';
       const autoFire = snap.turretAutoFire && !offline;
       const hostiles = offline ? [] : getHostileTargets();
+      const hasLiveHostiles = hostiles.some((h) => h.alive);
+
+      // Stand-down timer keeps turrets extended briefly after the last hostile dies before stowing
+      if (!offline && (hasLiveHostiles || snap.combatGraceRemaining > 0.1)) {
+        standDownTimer = 4.0;
+      } else if (standDownTimer > 0) {
+        standDownTimer = Math.max(0, standDownTimer - dt);
+      }
+
+      const shouldExtend = !offline && standDownTimer > 0;
+      const calLevel = snap.upgrades.turretCalibrationLevel;
+      const damageMul = 1 + calLevel * CARRIER_DEFENSE_CONFIG.turretDamageBonusPerLevel;
+      const trackingMul = 1 + calLevel * CARRIER_DEFENSE_CONFIG.turretTrackingBonusPerLevel;
+      const extendSpeed = 0.52 + calLevel * 0.14; // ~1.9s base extension, faster with upgrade
+      const retractSpeed = 0.45;
+
+      let sumDeploy = 0;
 
       for (let i = 0; i < turrets.length; i++) {
         const t = turrets[i];
@@ -350,15 +377,34 @@ export function createTurretSystem(
           }
         }
 
-        if (offline) {
+        // Smoothly extend or retract turret elevator out of armored hull casemate
+        if (shouldExtend) {
+          t.deployProgress = Math.min(1, t.deployProgress + dt * extendSpeed);
+        } else {
+          t.deployProgress = Math.max(0, t.deployProgress - dt * retractSpeed);
+        }
+        sumDeploy += t.deployProgress;
+
+        // Ease-out vertical lift from recessed armored casemate well
+        const liftT =
+          t.deployProgress <= 0.25
+            ? 0
+            : (t.deployProgress - 0.25) / 0.75;
+        const smoothLift = liftT * liftT * (3 - 2 * liftT);
+        t.yawPivot.position.y = t.config.position.y - RETRACT_DEPTH * (1 - smoothLift);
+        t.yawPivot.visible = t.deployProgress > 0.12;
+
+        const readyToFire = !offline && t.deployProgress >= 0.92;
+
+        if (!readyToFire) {
           t.target = null;
           t.burstShotsLeft = 0;
           t.beamActiveTime = 0;
           if (t.beamGroup) {
             t.beamGroup.visible = false;
           }
-          const stowYaw = snap.runPhase === 'active' ? 0 : t.currentYaw;
-          const stowPitch = snap.runPhase === 'active' ? 0.06 : 0.02;
+          const stowYaw = snap.runPhase === 'active' ? t.config.baseYaw : t.currentYaw;
+          const stowPitch = 0.06;
           let dYaw = stowYaw - t.currentYaw;
           while (dYaw > Math.PI) dYaw -= Math.PI * 2;
           while (dYaw < -Math.PI) dYaw += Math.PI * 2;
@@ -369,13 +415,21 @@ export function createTurretSystem(
           continue;
         }
 
+        // Re-evaluate target if focus-fire capital is enabled and current target isn't capital
+        const needCapitalSwitch =
+          snap.focusFireCapital &&
+          t.target &&
+          !t.target.id.startsWith('capital-') &&
+          hostiles.some((h) => h.alive && h.id.startsWith('capital-') && isTargetInFiringArc(t, h.position));
+
         if (
           !autoFire ||
           !t.target ||
           !t.target.alive ||
+          needCapitalSwitch ||
           !isTargetInFiringArc(t, t.target.position)
         ) {
-          t.target = autoFire ? pickTarget(t, hostiles) : null;
+          t.target = autoFire ? pickTarget(t, hostiles, snap.focusFireCapital) : null;
           if (!t.target) {
             t.burstShotsLeft = 0;
           }
@@ -396,7 +450,7 @@ export function createTurretSystem(
           while (dYaw < -Math.PI) dYaw += Math.PI * 2;
           const dPitch = desiredPitch - t.currentPitch;
 
-          const turnRate = t.config.weaponType === 'chaingun' ? 3.1 : 2.05;
+          const turnRate = (t.config.weaponType === 'chaingun' ? 3.2 : 2.15) * trackingMul;
           t.currentYaw += THREE.MathUtils.clamp(dYaw, -turnRate * dt, turnRate * dt);
           t.currentPitch += THREE.MathUtils.clamp(dPitch, -turnRate * dt, turnRate * dt);
           aimError = Math.hypot(dYaw, dPitch);
@@ -412,11 +466,11 @@ export function createTurretSystem(
         t.pitchPivot.rotation.x = t.currentPitch;
 
         if (t.config.weaponType === 'chaingun') {
-          if (autoFire && t.target && aimError < 0.16) {
+          if (autoFire && t.target && aimError < 0.18) {
             if (t.burstShotsLeft > 0) {
               t.shotInterval -= dt;
               if (t.shotInterval <= 0) {
-                t.shotInterval = 0.095;
+                t.shotInterval = 0.09;
                 t.burstShotsLeft--;
 
                 const idx = t.barrelIndex % t.muzzleOffsets.length;
@@ -428,13 +482,13 @@ export function createTurretSystem(
                   t.barrels[idx].position.z = -1.92;
 
                   const shotDir = t.target.position.clone().sub(tmpMuzzleWorld).normalize();
-                  shotDir.x += (Math.random() - 0.5) * 0.032;
-                  shotDir.y += (Math.random() - 0.5) * 0.032;
-                  shotDir.z += (Math.random() - 0.5) * 0.032;
+                  shotDir.x += (Math.random() - 0.5) * 0.03;
+                  shotDir.y += (Math.random() - 0.5) * 0.03;
+                  shotDir.z += (Math.random() - 0.5) * 0.03;
 
                   projectiles.spawnTracer(tmpMuzzleWorld, shotDir, 'friendly', {
-                    speed: 225,
-                    damage: 8,
+                    speed: 235,
+                    damage: Math.round(9 * damageMul),
                     color: PALETTE.tracerGold,
                     length: 5.0,
                   });
@@ -448,7 +502,7 @@ export function createTurretSystem(
               if (t.cooldown <= 0) {
                 t.burstShotsLeft = 8;
                 t.shotInterval = 0;
-                t.cooldown = 0.92 + Math.random() * 0.42;
+                t.cooldown = 0.88 + Math.random() * 0.4;
               }
             }
           }
@@ -462,7 +516,7 @@ export function createTurretSystem(
               !autoFire ||
               !t.target ||
               !t.target.alive ||
-              aimError > 0.24 ||
+              aimError > 0.26 ||
               !hasClearCarrierLineOfSight(tmpMuzzleWorld, t.target.position)
             ) {
               t.beamActiveTime = 0;
@@ -479,7 +533,7 @@ export function createTurretSystem(
               t.beamImpact.position.set(0, 0, dist);
               t.beamImpact.scale.setScalar(0.8 + Math.random() * 0.65);
 
-              t.target.applyDamage(38 * dt, t.target.position);
+              t.target.applyDamage(42 * damageMul * dt, t.target.position);
               if (Math.random() < dt * 11) {
                 vfx.spawnImpactSparks(t.target.position, PALETTE.beamGlow, 2);
               }
@@ -487,18 +541,22 @@ export function createTurretSystem(
           } else {
             t.beamGroup.visible = false;
             t.beamCooldown -= dt;
-            if (autoFire && t.target && aimError < 0.12 && t.beamCooldown <= 0) {
+            if (autoFire && t.target && aimError < 0.14 && t.beamCooldown <= 0) {
               tmpMuzzleWorld.copy(t.muzzleOffsets[0]);
               t.pitchPivot.localToWorld(tmpMuzzleWorld);
               if (hasClearCarrierLineOfSight(tmpMuzzleWorld, t.target.position)) {
-                t.beamActiveTime = 1.55 + Math.random() * 0.45;
-                t.beamCooldown = 1.85 + Math.random() * 0.65;
+                t.beamActiveTime = 1.6 + Math.random() * 0.45;
+                t.beamCooldown = 1.75 + Math.random() * 0.6;
                 vfx.spawnMuzzleFlash(tmpMuzzleWorld, PALETTE.beamGlow, 1.55);
               }
             }
           }
         }
       }
+
+      lastAvgDeploy = turrets.length > 0 ? sumDeploy / turrets.length : 0;
+      onDeployProgress?.(lastAvgDeploy);
+      store.setTurretDeployState(lastAvgDeploy, lastAvgDeploy >= 0.92);
     },
   };
 }
